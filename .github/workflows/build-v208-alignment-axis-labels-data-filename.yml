@@ -1,0 +1,275 @@
+طname: Build SurveyQuant v1.0.208 Alignment, Axis Labels and Data Filename Fix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-v208-alignment-axis-labels-data-filename.yml"
+      - "SurveyQuant_v1.0.208_ALIGNMENT_AXIS_LABEL_FILE_NAME_PATCH.zip"
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: surveyquant-v208-alignment-axis-labels-data-filename
+  cancel-in-progress: false
+
+jobs:
+  build_v208:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python and Node
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download exact successful V206 APK and complete source
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$RUNNER_TEMP/v206-base"
+          SRC="$RUNNER_TEMP/v208-source"
+          PATCH="$RUNNER_TEMP/v208-patch"
+          OUT="$RUNNER_TEMP/v208-release"
+          FIX="$RUNNER_TEMP/v208-fixtures"
+          mkdir -p "$BASE" "$SRC" "$PATCH" "$OUT" "$FIX"
+          gh run download 47827053307 \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "SurveyQuant-v1.0.206-ALIGNMENT-BACKGROUND-SESSION" \
+            --dir "$BASE"
+          APK="$BASE/SurveyQuant_v1.0.206_FREE_ANDROID.apk"
+          SOURCE_ZIP="$BASE/SurveyQuant_v1.0.206_FREE_SOURCE_PATCH.zip"
+          PATCH_ZIP="$GITHUB_WORKSPACE/SurveyQuant_v1.0.208_ALIGNMENT_AXIS_LABEL_FILE_NAME_PATCH.zip"
+          test -s "$APK" && test -s "$SOURCE_ZIP" && test -s "$PATCH_ZIP"
+          unzip -tq "$SOURCE_ZIP" >/dev/null
+          unzip -tq "$PATCH_ZIP" >/dev/null
+          unzip -q "$SOURCE_ZIP" -d "$SRC"
+          unzip -q "$PATCH_ZIP" -d "$PATCH"
+          for f in index.html SurveyQuant_v1.0.177_CAD_ENGINE.js SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py SurveyQuant_v1.0.177_POINT_PARSER_TEST.js SurveyQuant_v1.0.177_ANDROID_FILE_BYTES_TEST.js SurveyQuant_v1.0.177_PDF_VECTOR_DXF_TEST.js pdfjs-v3.11.174.min.js pdfjs-worker-v3.11.174.min.js V177_VECTOR_TEST.pdf; do
+            test -s "$SRC/$f" || { echo "Missing V206 source file: $f"; exit 1; }
+          done
+          for f in SurveyQuant_v1.0.207_ALIGNMENT_DATA_FIX.py SurveyQuant_v1.0.207_ALIGNMENT_DATA_TEST.js SurveyQuant_v1.0.207_ALIGNMENT_DXF_TEST.js SurveyQuant_v1.0.207_ALIGNMENT_BACKGROUND_SESSION_TEST.js SurveyQuant_v1.0.207_APP_PROJECT_TEST.js make_v207_alignment_fixtures.py audit_v207_alignment_fixtures.py SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_PATCH.py SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_TEST.js; do
+            test -s "$PATCH/$f" || { echo "Missing V208 patch/test file: $f"; exit 1; }
+          done
+          cp "$APK" "$OUT/SurveyQuant_v1.0.206_BASE.apk"
+          echo "V208_BASE_APK=$APK" >> "$GITHUB_ENV"
+          echo "V208_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
+          echo "V208_PATCH_DIR=$PATCH" >> "$GITHUB_ENV"
+          echo "V208_RELEASE_DIR=$OUT" >> "$GITHUB_ENV"
+          echo "V208_FIXTURE_DIR=$FIX" >> "$GITHUB_ENV"
+
+      - name: Apply cumulative V207 and V208 fixes to the APK-bound source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile \
+            "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DATA_FIX.py" \
+            "$V208_PATCH_DIR/SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_PATCH.py"
+          python3 "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DATA_FIX.py" \
+            "$V208_SOURCE_DIR/index.html" \
+            --cad-engine "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js"
+          python3 "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DATA_FIX.py" \
+            "$V208_SOURCE_DIR/index.html" \
+            --cad-engine "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js" \
+            --check-only
+          python3 "$V208_PATCH_DIR/SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_PATCH.py" \
+            "$V208_SOURCE_DIR/index.html" \
+            --cad-engine "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js"
+          python3 "$V208_PATCH_DIR/SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_PATCH.py" \
+            "$V208_SOURCE_DIR/index.html" \
+            --cad-engine "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js" \
+            --check-only
+          node --check "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js"
+          node --check "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DATA_TEST.js"
+          node --check "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DXF_TEST.js"
+          node --check "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_BACKGROUND_SESSION_TEST.js"
+          node --check "$V208_PATCH_DIR/SurveyQuant_v1.0.207_APP_PROJECT_TEST.js"
+          node --check "$V208_PATCH_DIR/SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_TEST.js"
+
+      - name: Run alignment, point export, filename, axis label and session regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check ezdxf==1.4.4
+          python3 "$V208_PATCH_DIR/make_v207_alignment_fixtures.py" "$V208_FIXTURE_DIR"
+          node "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DATA_TEST.js" \
+            "$V208_SOURCE_DIR/index.html" "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js"
+          node "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DXF_TEST.js" \
+            "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js" \
+            "$V208_SOURCE_DIR/index.html" "$V208_FIXTURE_DIR"
+          python3 "$V208_PATCH_DIR/audit_v207_alignment_fixtures.py" "$V208_FIXTURE_DIR"
+          node "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_BACKGROUND_SESSION_TEST.js" \
+            "$V208_SOURCE_DIR/index.html" "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js"
+          node "$V208_PATCH_DIR/SurveyQuant_v1.0.207_APP_PROJECT_TEST.js" "$V208_SOURCE_DIR/index.html"
+          node "$V208_PATCH_DIR/SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_TEST.js" \
+            "$V208_SOURCE_DIR/index.html" \
+            "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js" "$V208_FIXTURE_DIR"
+          node "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_POINT_PARSER_TEST.js" "$V208_SOURCE_DIR/index.html"
+          node "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_ANDROID_FILE_BYTES_TEST.js" "$V208_SOURCE_DIR/index.html"
+          node "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_PDF_VECTOR_DXF_TEST.js" \
+            "$V208_SOURCE_DIR/pdfjs-v3.11.174.min.js" \
+            "$V208_SOURCE_DIR/pdfjs-worker-v3.11.174.min.js" \
+            "$V208_SOURCE_DIR/V177_VECTOR_TEST.pdf" \
+            "$V208_RELEASE_DIR/V208_PDF_VECTOR_TEST_OUT.dxf"
+
+      - name: Verify all inline JavaScript blocks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V208_SOURCE_DIR/index.html" "$RUNNER_TEMP/v208-inline" <<'PY'
+          from pathlib import Path
+          import re, subprocess, sys
+          html=Path(sys.argv[1]).read_text(encoding='utf-8')
+          out=Path(sys.argv[2]); out.mkdir(parents=True,exist_ok=True)
+          count=0
+          for i,m in enumerate(re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>',html,re.I)):
+              attrs,body=m.group(1),m.group(2)
+              if not body.strip() or re.search(r'type\s*=\s*["\'](?:application/json|application/octet-stream|importmap)["\']',attrs,re.I):
+                  continue
+              f=out/f'inline-{i:04}.js'; f.write_text(body,encoding='utf-8')
+              r=subprocess.run(['node','--check',str(f)],capture_output=True,text=True)
+              if r.returncode: raise SystemExit(f'Inline JS #{i} failed: {r.stderr}')
+              count+=1
+          if count<6: raise SystemExit(f'Expected at least 6 inline JS blocks; found {count}')
+          print(f'PASS inline JavaScript syntax: {count} blocks')
+          PY
+
+      - name: Set V208 version and package the fully tested source into APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py" <<'PY'
+          from pathlib import Path
+          import re,sys
+          p=Path(sys.argv[1]); src=p.read_text(encoding='utf-8')
+          expected=[('OLD_NAME',"'1.0.206'"),('NEW_NAME',"'1.0.208'"),('NEW_CODE','208')]
+          for key,value in expected:
+              pattern=re.compile(rf'(?m)^{key}\s*=\s*[^\r\n]+$')
+              found=list(pattern.finditer(src))
+              if len(found)!=1: raise SystemExit(f'Expected one {key} constant, found {len(found)}')
+              src=pattern.sub(f'{key} = {value}',src,count=1)
+          for key,value in expected:
+              if not re.search(rf'(?m)^{key}\s*=\s*{re.escape(value)}$',src):
+                  raise SystemExit(f'{key} version constant mismatch')
+          p.write_text(src,encoding='utf-8'); compile(src,str(p),'exec')
+          print('PASS APK version constants: versionName=1.0.208, versionCode=208')
+          PY
+          python3 "$V208_SOURCE_DIR/SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py" \
+            --apk-input "$V208_BASE_APK" \
+            --apk-output "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_UNSIGNED.apk" \
+            --html-to-inject "$V208_SOURCE_DIR/index.html"
+          test -s "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_UNSIGNED.apk"
+          unzip -tq "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_UNSIGNED.apk"
+
+      - name: Verify corrected orientation and selected filename are embedded in APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_UNSIGNED.apk" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              html=z.read('assets/index.html').decode('utf-8')
+          required=[
+              'sameBytesExact(state.source.bytes,state.target.bytes)',
+              'المصدر P1: E=', '| P2: E=', 'المرجع P1: E=', '| P2: E=',
+              'id="sq177-data-file-name"',
+              'function updateDataFileName(name)',
+              'resetData({keepFileInput:true})',
+              'dxfLayerTableInventory(sourceBytes)!==dxfLayerTableInventory(outputBytes)',
+              'dxfBlockHeaderInventory(sourceBytes)!==dxfBlockHeaderInventory(outputBytes)',
+              'const mleaderText=', 'code>=300&&code<=309',
+              'نطاق اللوحة الناتجة',
+              '1.0.208-axis-labels-file-name'
+          ]
+          missing=[x for x in required if x not in html]
+          if missing: raise SystemExit('Packaged V208 APK missing: '+', '.join(missing))
+          embedded=html.split('<script id="sq176-cad-engine">',1)[1].split('</script>',1)[0]
+          if 'rejectIdentityAlignment(picked);' in embedded:
+              raise SystemExit('Packaged APK still contains the false identity transform rejection')
+          if 'sameBytesExact(state.source.bytes,state.target.bytes)' not in embedded:
+              raise SystemExit('Packaged APK embedded live alignment lacks exact-byte duplicate check')
+          if 'code>=300&&code<=309' not in embedded or 'const mleaderText=' not in embedded:
+              raise SystemExit('Packaged APK embedded CAD parser does not expose MULTILEADER axis names')
+          print('PASS V208 APK payload: identity geometry allowed for distinct files; coordinate diagnostics; filename UI; layer/block audits; embedded MULTILEADER labels; output bounds')
+          PY
+
+      - name: Sign, align and verify V208 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SURVEYQUANT_KEYSTORE_BASE64" && test -n "$SURVEYQUANT_KEYSTORE_PASSWORD" && test -n "$SURVEYQUANT_KEY_ALIAS" && test -n "$SURVEYQUANT_KEY_PASSWORD"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -print | sort -V | tail -n 1)"; fi
+          test -x "$SDKMANAGER"
+          set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null; set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "build-tools;35.0.0" >/dev/null
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$V208_RELEASE_DIR/SurveyQuant_v1.0.208_ALIGNED.apk"
+          FINAL="$V208_RELEASE_DIR/SurveyQuant_v1.0.208_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          "$SDK_ROOT/build-tools/35.0.0/zipalign" -f -p 4 "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" sign --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD --out "$FINAL" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$FINAL"
+          "$SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$FINAL" | grep -E "package: name=.*versionCode='208'.*versionName='1.0.208'"
+          unzip -tq "$FINAL"
+          rm -f "$ALIGNED" "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_UNSIGNED.apk"
+
+      - name: Package complete V208 source patch, test reports and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DATA_FIX.py" "$V208_SOURCE_DIR/"
+          cp "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DATA_TEST.js" "$V208_SOURCE_DIR/"
+          cp "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_DXF_TEST.js" "$V208_SOURCE_DIR/"
+          cp "$V208_PATCH_DIR/SurveyQuant_v1.0.207_ALIGNMENT_BACKGROUND_SESSION_TEST.js" "$V208_SOURCE_DIR/"
+          cp "$V208_PATCH_DIR/SurveyQuant_v1.0.207_APP_PROJECT_TEST.js" "$V208_SOURCE_DIR/"
+          cp "$V208_PATCH_DIR/make_v207_alignment_fixtures.py" "$V208_SOURCE_DIR/"
+          cp "$V208_PATCH_DIR/audit_v207_alignment_fixtures.py" "$V208_SOURCE_DIR/"
+          cp "$V208_PATCH_DIR/SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_PATCH.py" "$V208_SOURCE_DIR/"
+          cp "$V208_PATCH_DIR/SurveyQuant_v1.0.208_AXIS_LABEL_FILE_NAME_TEST.js" "$V208_SOURCE_DIR/"
+          cat > "$V208_RELEASE_DIR/README_V208_AR.md" <<'TXT'
+          SurveyQuant V1.0.208
+          إصلاحات تراكمية للتوجيه، أسماء المحاور، وحقل اسم ملف استخراج الداتا.
+          - التوجيه يسمح بتحويل هوية صحيح هندسيًا بين ملفين مختلفين، ويرفض فقط تطابق بايتات الملفين بالكامل.
+          - يظهر إحداثيات نقاط المصدر والمرجع الأربع واتجاه الخطين والدوران والمقياس والإزاحة وخطأ المطابقة.
+          - فحص حفظ DXF يحمي أنواع/ترتيب الكيانات وأسماء النصوص وخصائص الطبقات ورؤوس البلوكات.
+          - معاينة MULTILEADER/MLEADER تعرض النص المحفوظ في group code 304 وموضع النص.
+          - اختيار ملف الداتا يحتفظ بالملف المحدد ويعرض اسمه، بينما المسح الصريح يفرغ الحقل والاسم.
+          - يوضح نجاح الحفظ نطاق إحداثيات الناتج والمرجع. لا يتم إجبار الإحداثيات السالبة إلى موجبة.
+          اختبارات CI تشمل حساب التوجيه، provenance للنقاط، DXF R2018 وR12، المحاور والطبقات والبلوكات، صيغ نقاط PNT/CSV/TXT/SDR/BNT وXLSX/PDF، حفظ اسم الملف، وMULTILEADER.
+          الاختبارات آلية وليست تجربة على هاتف فعلي أو على DWG/Civil 3D خاص بالمستخدم. عناصر DWG Proxy التي لا يحولها قارئ DWG إلى DXF قياسي تحتاج ملف عينة للتحقق.
+          TXT
+          rm -rf "$V208_SOURCE_DIR/__pycache__"
+          (cd "$V208_SOURCE_DIR" && zip -qr "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_FREE_SOURCE_PATCH.zip" .)
+          unzip -tq "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_FREE_SOURCE_PATCH.zip"
+          sha256sum "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_FREE_ANDROID.apk" "$V208_RELEASE_DIR/SurveyQuant_v1.0.208_FREE_SOURCE_PATCH.zip" > "$V208_RELEASE_DIR/SHA256SUMS.txt"
+          cat "$V208_RELEASE_DIR/SHA256SUMS.txt"
+
+      - name: Upload V208 APK, full source patch, README and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.208-ALIGNMENT-AXIS-LABEL-DATA-FILENAME
+          path: |
+            ${{ runner.temp }}/v208-release/SurveyQuant_v1.0.208_FREE_ANDROID.apk
+            ${{ runner.temp }}/v208-release/SurveyQuant_v1.0.208_FREE_SOURCE_PATCH.zip
+            ${{ runner.temp }}/v208-release/README_V208_AR.md
+            ${{ runner.temp }}/v208-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
