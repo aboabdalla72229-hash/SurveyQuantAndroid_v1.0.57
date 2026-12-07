@@ -1,0 +1,552 @@
+name: Build SurveyQuant v1.0.205 DXF Byte-Preserving Point Export
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-v205-dxf-preserve-export.yml"
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: surveyquant-v205-dxf-preserve-export
+  cancel-in-progress: false
+
+jobs:
+  build_v205:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python and Node
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download the tested V204 APK and complete source
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$RUNNER_TEMP/v204-base"
+          SRC="$RUNNER_TEMP/v205-source"
+          OUT="$RUNNER_TEMP/v205-release"
+          mkdir -p "$BASE" "$SRC" "$OUT"
+          gh run download 47812495315 \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "SurveyQuant-v1.0.204-TOUCH-SELECTION-ALIGNMENT" \
+            --dir "$BASE"
+          APK="$BASE/SurveyQuant_v1.0.204_FREE_ANDROID.apk"
+          PATCH="$BASE/SurveyQuant_v1.0.204_FREE_SOURCE_PATCH.zip"
+          test -s "$APK" && test -s "$PATCH"
+          unzip -tq "$PATCH" >/dev/null
+          unzip -q "$PATCH" -d "$SRC"
+          test -s "$SRC/index.html"
+          test -s "$SRC/SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py"
+          cp "$APK" "$OUT/SurveyQuant_v1.0.204_BASE.apk"
+          echo "V205_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
+          echo "V205_RELEASE_DIR=$OUT" >> "$GITHUB_ENV"
+          echo "V205_BASE_APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Install embedded V205 patch and CAD regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, os
+          from pathlib import Path
+          files = {
+          "SurveyQuant_v1.0.205_DXF_PRESERVE_PATCH.py": """
+          IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiJQYXRjaCBTdXJ2ZXlRdWFudCdzIHBvaW50LWJvYXJk
+          IERYRiBleHBvcnRlciB0byBhcHBlbmQgYW5ub3RhdGlvbnMgdG8gcmF3IERYRiBieXRlcy4iIiIK
+          ZnJvbSBfX2Z1dHVyZV9fIGltcG9ydCBhbm5vdGF0aW9ucwppbXBvcnQgYXJncGFyc2UKZnJvbSBw
+          YXRobGliIGltcG9ydCBQYXRoCgpPTEQgPSAnJycgZnVuY3Rpb24gYnVpbGRCb2FyZER4ZkJ5dGVz
+          KGJvYXJkQnl0ZXMscG9pbnRzPVtdLHNldHRpbmdzPXBvaW50U3R5bGVTZXR0aW5ncygpKXsKICBp
+          ZighKGJvYXJkQnl0ZXMgaW5zdGFuY2VvZiBVaW50OEFycmF5KXx8IWJvYXJkQnl0ZXMubGVuZ3Ro
+          KXRocm93IG5ldyBFcnJvcign2KjYp9mK2KrYp9iqINmE2YjYrdipIERYRiDYp9mE2KPYtdmE2YrY
+          qSDYutmK2LEg2YXYqtin2K3YqS4nKTsKICBpZighQXJyYXkuaXNBcnJheShwb2ludHMpKXRocm93
+          IG5ldyBFcnJvcign2YLYp9im2YXYqSDZhtmC2KfYtyDYp9mE2KrYtdiv2YrYsSDYutmK2LEg2LXY
+          p9mE2K3YqS4nKTsKICBpZighcG9pbnRzLmxlbmd0aClyZXR1cm4gYm9hcmRCeXRlcy5zbGljZSgp
+          OwogIGNvbnN0IGFubj1hbm5vdGF0aW9uRHhmKHBvaW50cyxzZXR0aW5ncyksbWVyZ2VkPUNBRCgp
+          Lm1lcmdlUmF3RHhmQm9hcmRzKGJvYXJkQnl0ZXMsYW5uKTsKICBpZighbWVyZ2VkPy5ieXRlcz8u
+          bGVuZ3RoKXRocm93IG5ldyBFcnJvcign2KrYudiw2LEg2K/ZhdisINi52YTYp9mF2KfYqiDYp9mE
+          2YbZgtin2Lcg2YXYuSDYs9is2YTYp9iqIERYRiDYp9mE2KPYtdmE2YrYqS4g2YTZhSDZitiq2YUg
+          2KXYtdiv2KfYsSDZhdmE2YEg2YbYp9mC2LUuJyk7CiAgcmV0dXJuIG1lcmdlZC5ieXRlczsKIH0K
+          JycnCgpORVcgPSAnJycgZnVuY3Rpb24gYnVpbGRQb2ludEFubm90YXRpb25FbnRpdGllcyhwb2lu
+          dHMsc2V0dGluZ3M9cG9pbnRTdHlsZVNldHRpbmdzKCkpewogIGNvbnN0IG1hcmtlcj1NYXRoLm1h
+          eCguMDAxLE1hdGguYWJzKE51bWJlcihzZXR0aW5ncy5tYXJrZXJTaXplKXx8LjE1KSk7CiAgY29u
+          c3QgdGV4dEhlaWdodD1NYXRoLm1heCguMDUsTnVtYmVyKHNldHRpbmdzLnRleHRTaXplKXx8LjI1
+          KTsKICBjb25zdCBzdHlsZT1bJ2Nyb3NzJywnY2lyY2xlJywnc3F1YXJlJ10uaW5jbHVkZXMoc2V0
+          dGluZ3MubWFya2VyU3R5bGUpP3NldHRpbmdzLm1hcmtlclN0eWxlOidjcm9zcyc7CiAgY29uc3Qg
+          cG9pbnRDb2xvcj1hY2lDb2xvcihzZXR0aW5ncy5tYXJrZXJDb2xvciksdGV4dENvbG9yPWFjaUNv
+          bG9yKHNldHRpbmdzLnRleHRDb2xvcik7CiAgY29uc3QgbGFiZWxNb2RlPXNldHRpbmdzLmxhYmVs
+          TW9kZXx8J2lkJyxvdXQ9W107CiAgY29uc3QgbGluZT0oYSxiKT0+b3V0LnB1c2goe3R5cGU6J0xJ
+          TkUnLGxheWVyOidTVVJWRVlfUE9JTlRTJyxjb2xvcjpwb2ludENvbG9yLGEsYn0pOwogIGZvcihj
+          b25zdCBwIG9mIHBvaW50cyl7CiAgIGNvbnN0IHg9TnVtYmVyKHA/LmVhc3RpbmcpLHk9TnVtYmVy
+          KHA/Lm5vcnRoaW5nKSx6PU51bWJlcihwPy5lbGV2YXRpb24pOwogICBpZighW3gseSx6XS5ldmVy
+          eShOdW1iZXIuaXNGaW5pdGUpKXRocm93IG5ldyBFcnJvcign2KXYrdiv2KfYq9mK2KfYqiDYp9mE
+          2YbZgti32Kkg2LrZitixINi12KfZhNit2KkuJyk7CiAgIGNvbnN0IHBvcz17eCx5LHp9OwogICBv
+          dXQucHVzaCh7dHlwZTonUE9JTlQnLGxheWVyOidTVVJWRVlfUE9JTlRTJyxjb2xvcjpwb2ludENv
+          bG9yLHBvc2l0aW9uOnBvc30pOwogICBpZihzdHlsZT09PSdjaXJjbGUnKW91dC5wdXNoKHt0eXBl
+          OidDSVJDTEUnLGxheWVyOidTVVJWRVlfUE9JTlRTJyxjb2xvcjpwb2ludENvbG9yLGNlbnRlcjpw
+          b3MscmFkaXVzOm1hcmtlcn0pOwogICBlbHNlIGlmKHN0eWxlPT09J3NxdWFyZScpewogICAgbGlu
+          ZSh7eDp4LW1hcmtlcix5OnktbWFya2VyLHp9LHt4OngrbWFya2VyLHk6eS1tYXJrZXIsen0pOwog
+          ICAgbGluZSh7eDp4K21hcmtlcix5OnktbWFya2VyLHp9LHt4OngrbWFya2VyLHk6eSttYXJrZXIs
+          en0pOwogICAgbGluZSh7eDp4K21hcmtlcix5OnkrbWFya2VyLHp9LHt4OngtbWFya2VyLHk6eStt
+          YXJrZXIsen0pOwogICAgbGluZSh7eDp4LW1hcmtlcix5OnkrbWFya2VyLHp9LHt4OngtbWFya2Vy
+          LHk6eS1tYXJrZXIsen0pOwogICB9ZWxzZXsKICAgIGxpbmUoe3g6eC1tYXJrZXIseSx6fSx7eDp4
+          K21hcmtlcix5LHp9KTsKICAgIGxpbmUoe3gseTp5LW1hcmtlcix6fSx7eCx5OnkrbWFya2VyLHp9
+          KTsKICAgfQogICBjb25zdCBsYWJlbD1sYWJlbE1vZGU9PT0neHknP2BYPSR7Zm10KHgpfSBZPSR7
+          Zm10KHkpfWA6U3RyaW5nKHAuaWQ/PycnKTsKICAgb3V0LnB1c2goe3R5cGU6J1RFWFQnLGxheWVy
+          OidTVVJWRVlfTEFCRUxTJyxjb2xvcjp0ZXh0Q29sb3IscG9zaXRpb246e3g6eCttYXJrZXIqMS40
+          LHk6eSttYXJrZXIqMS40LHp9LGhlaWdodDp0ZXh0SGVpZ2h0LHJvdGF0aW9uOjAsdGV4dDpsYWJl
+          bH0pOwogIH0KICByZXR1cm4gb3V0OwogfQogZnVuY3Rpb24gYnVpbGRCb2FyZER4ZkJ5dGVzKGJv
+          YXJkQnl0ZXMscG9pbnRzPVtdLHNldHRpbmdzPXBvaW50U3R5bGVTZXR0aW5ncygpKXsKICBpZigh
+          KGJvYXJkQnl0ZXMgaW5zdGFuY2VvZiBVaW50OEFycmF5KXx8IWJvYXJkQnl0ZXMubGVuZ3RoKXRo
+          cm93IG5ldyBFcnJvcign2KjYp9mK2KrYp9iqINmE2YjYrdipIERYRiDYp9mE2KPYtdmE2YrYqSDY
+          utmK2LEg2YXYqtin2K3YqS4nKTsKICBpZighQXJyYXkuaXNBcnJheShwb2ludHMpKXRocm93IG5l
+          dyBFcnJvcign2YLYp9im2YXYqSDZhtmC2KfYtyDYp9mE2KrYtdiv2YrYsSDYutmK2LEg2LXYp9mE
+          2K3YqS4nKTsKICBpZighcG9pbnRzLmxlbmd0aClyZXR1cm4gYm9hcmRCeXRlcy5zbGljZSgpOwog
+          IC8vIERvIG5vdCBjcmVhdGUgYSBzZWNvbmQgQUMxMDA5IGRyYXdpbmcgYW5kIG1lcmdlIGl0cyB0
+          YWJsZXMgaW50byB0aGUgdXNlcidzIGZpbGUuCiAgLy8gQXBwZW5kIG9ubHkgbmV3IGVudGl0aWVz
+          IHRvIHRoZSBvcmlnaW5hbCBFTlRJVElFUyBzZWN0aW9uLCBwcmVzZXJ2aW5nIHRoZQogIC8vIG9y
+          aWdpbmFsIEhFQURFUi9CTE9DS1Mvb2JqZWN0cy9lbnRpdGllcyBhbmQgYWxsIGV4aXN0aW5nIENB
+          RCByZWNvcmRzIHZlcmJhdGltLgogIGNvbnN0IGFkZGl0aW9ucz1idWlsZFBvaW50QW5ub3RhdGlv
+          bkVudGl0aWVzKHBvaW50cyxzZXR0aW5ncyk7CiAgY29uc3Qgb3V0cHV0PW1lcmdlUHJvamVjdGlv
+          bkR4ZlByZXNlcnZpbmdSZWZlcmVuY2UoYm9hcmRCeXRlcyxhZGRpdGlvbnMpOwogIGlmKCEob3V0
+          cHV0IGluc3RhbmNlb2YgVWludDhBcnJheSl8fG91dHB1dC5sZW5ndGg8PWJvYXJkQnl0ZXMubGVu
+          Z3RoKXRocm93IG5ldyBFcnJvcign2YTZhSDZitmG2KzYrSDYpdmE2K3Yp9mCINi52YTYp9mF2KfY
+          qiDYp9mE2YbZgtin2Lcg2KjYp9mE2YTZiNit2Kkg2KfZhNij2LXZhNmK2KnYmyDZhNmFINmK2KrZ
+          hSDYpdi12K/Yp9ixINmF2YTZgSDYqNiv2YrZhC4nKTsKICBjb25zdCBpc3N1ZT1pbnNwZWN0UHJl
+          c2VydmVkUmVmZXJlbmNlRFhGKG5ldyBUZXh0RGVjb2Rlcignd2luZG93cy0xMjUyJykuZGVjb2Rl
+          KG91dHB1dCkpOwogIGlmKGlzc3VlKXRocm93IG5ldyBFcnJvcihpc3N1ZSsnINiq2YUg2KXZitmC
+          2KfZgSDYp9mE2K3Zgdi4INmE2K3Zhdin2YrYqSDYp9mE2YTZiNit2Kkg2KfZhNij2LXZhNmK2Kku
+          Jyk7CiAgcmV0dXJuIG91dHB1dDsKIH0KJycnCgoKZGVmIGFwcGx5KHBhdGg6IFBhdGgsIGNoZWNr
+          X29ubHk6IGJvb2w9RmFsc2UpIC0+IE5vbmU6CiAgICBpZiBub3QgcGF0aC5pc19maWxlKCk6CiAg
+          ICAgICAgcmFpc2UgU3lzdGVtRXhpdChmJ0hUTUwgc291cmNlIG5vdCBmb3VuZDoge3BhdGh9JykK
+          ICAgIHRleHQgPSBwYXRoLnJlYWRfdGV4dChlbmNvZGluZz0ndXRmLTgnKQogICAgY291bnRfb2xk
+          ID0gdGV4dC5jb3VudChPTEQpCiAgICBjb3VudF9uZXcgPSB0ZXh0LmNvdW50KE5FVykKICAgIGlm
+          IGNoZWNrX29ubHk6CiAgICAgICAgaWYgY291bnRfb2xkICE9IDAgb3IgY291bnRfbmV3ICE9IDE6
+          CiAgICAgICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoZidWMjA1IGNoZWNrIGZhaWxlZDogb2xkPXtj
+          b3VudF9vbGR9LCBuZXc9e2NvdW50X25ld30nKQogICAgICAgIGlmICdDQUQoKS5tZXJnZVJhd0R4
+          ZkJvYXJkcyhib2FyZEJ5dGVzLGFubiknIGluIHRleHQ6CiAgICAgICAgICAgIHJhaXNlIFN5c3Rl
+          bUV4aXQoJ1YyMDUgY2hlY2sgZmFpbGVkOiBvbGQgY3Jvc3MtdmVyc2lvbiB0YWJsZSBtZXJnZSBj
+          YWxsIHJlbWFpbnMnKQogICAgICAgIHByaW50KCdQQVNTIFYyMDUgcmF3LURYRiBwb2ludCBleHBv
+          cnQgcGF0Y2ggaXMgcHJlc2VudCBleGFjdGx5IG9uY2UnKQogICAgICAgIHJldHVybgogICAgaWYg
+          Y291bnRfb2xkICE9IDE6CiAgICAgICAgcmFpc2UgU3lzdGVtRXhpdChmJ0V4cGVjdGVkIGV4YWN0
+          bHkgb25lIG9sZCBib2FyZCBleHBvcnRlciwgZm91bmQge2NvdW50X29sZH07IHNvdXJjZSBsZWZ0
+          IHVuY2hhbmdlZCcpCiAgICBpZiBjb3VudF9uZXc6CiAgICAgICAgcmFpc2UgU3lzdGVtRXhpdChm
+          J1YyMDUgcGF0Y2ggYWxyZWFkeSBwcmVzZW50IHtjb3VudF9uZXd9IHRpbWUocyk7IHNvdXJjZSBs
+          ZWZ0IHVuY2hhbmdlZCcpCiAgICBwYXRjaGVkID0gdGV4dC5yZXBsYWNlKE9MRCwgTkVXLCAxKQog
+          ICAgaWYgJ0NBRCgpLm1lcmdlUmF3RHhmQm9hcmRzKGJvYXJkQnl0ZXMsYW5uKScgaW4gcGF0Y2hl
+          ZDoKICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KCdPbGQgdGFibGUgbWVyZ2UgY2FsbCByZW1haW5z
+          IGFmdGVyIHBhdGNoJykKICAgIGlmIHBhdGNoZWQuY291bnQoJ2Z1bmN0aW9uIGJ1aWxkUG9pbnRB
+          bm5vdGF0aW9uRW50aXRpZXMoJykgIT0gMToKICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KCdFeHBl
+          Y3RlZCBvbmUgcG9pbnQgYW5ub3RhdGlvbiBidWlsZGVyIGFmdGVyIHBhdGNoJykKICAgIHBhdGgu
+          d3JpdGVfdGV4dChwYXRjaGVkLCBlbmNvZGluZz0ndXRmLTgnKQogICAgcHJpbnQoJ1BBU1MgVjIw
+          NSBwYXRjaCBhcHBsaWVkOiBwb2ludCBhbm5vdGF0aW9ucyBhcHBlbmQgdG8gb3JpZ2luYWwgRFhG
+          IGJ5dGVzJykKCgpkZWYgbWFpbigpIC0+IE5vbmU6CiAgICBwYXJzZXIgPSBhcmdwYXJzZS5Bcmd1
+          bWVudFBhcnNlcigpCiAgICBwYXJzZXIuYWRkX2FyZ3VtZW50KCdodG1sJywgdHlwZT1QYXRoKQog
+          ICAgcGFyc2VyLmFkZF9hcmd1bWVudCgnLS1jaGVjay1vbmx5JywgYWN0aW9uPSdzdG9yZV90cnVl
+          JykKICAgIGFyZ3MgPSBwYXJzZXIucGFyc2VfYXJncygpCiAgICBhcHBseShhcmdzLmh0bWwsIGFy
+          Z3MuY2hlY2tfb25seSkKCmlmIF9fbmFtZV9fID09ICdfX21haW5fXyc6CiAgICBtYWluKCkK
+          """,
+          "SurveyQuant_v1.0.205_DXF_PRESERVE_TEST.js": """
+          Y29uc3QgZnMgPSByZXF1aXJlKCdmcycpOwpjb25zdCB2bSA9IHJlcXVpcmUoJ3ZtJyk7CmNvbnN0
+          IFtodG1sUGF0aCwgbW9kZXJuSW4sIG1vZGVybk91dCwgbGVnYWN5SW4sIGxlZ2FjeU91dF0gPSBw
+          cm9jZXNzLmFyZ3Yuc2xpY2UoMik7CmNvbnN0IGh0bWwgPSBmcy5yZWFkRmlsZVN5bmMoaHRtbFBh
+          dGgsICd1dGY4Jyk7CmZ1bmN0aW9uIHNsaWNlQmV0d2VlbihzdGFydCwgZW5kKSB7CiAgY29uc3Qg
+          YSA9IGh0bWwuaW5kZXhPZihzdGFydCksIGIgPSBodG1sLmluZGV4T2YoZW5kLCBhICsgc3RhcnQu
+          bGVuZ3RoKTsKICBpZiAoYSA8IDAgfHwgYiA8IDApIHRocm93IG5ldyBFcnJvcihgQ291bGQgbm90
+          IGV4dHJhY3QgcHJvZHVjdGlvbiBzb3VyY2U6ICR7c3RhcnR9YCk7CiAgcmV0dXJuIGh0bWwuc2xp
+          Y2UoYSwgYik7Cn0KY29uc3QgY3R4ID0gdm0uY3JlYXRlQ29udGV4dCh7CiAgY29uc29sZSwgVGV4
+          dEVuY29kZXIsIFRleHREZWNvZGVyLCBVaW50OEFycmF5LCBBcnJheUJ1ZmZlciwgQmlnSW50LAog
+          IE1hdGgsIE51bWJlciwgU3RyaW5nLCBNYXAsIFNldCwgRGF0ZSwgUHJvbWlzZSwgSW5maW5pdHks
+          IGlzRmluaXRlCn0pOwovLyBFeGFjdCBzaGFyZWQgRFhGIHByZXNlcnZhdGlvbi9wYXJzZXIvbWVy
+          Z2UgY29kZSBmcm9tIHRoZSBwcm9kdWN0aW9uIEhUTUwuCnZtLnJ1bkluQ29udGV4dChzbGljZUJl
+          dHdlZW4oJ2Z1bmN0aW9uIGluc3BlY3RQcmVzZXJ2ZWRSZWZlcmVuY2VEWEYnLCAnYXN5bmMgZnVu
+          Y3Rpb24gZG93bmxvYWRRdWFudERYRigpeycpLCBjdHgsIHtmaWxlbmFtZTonc3VydmV5cXVhbnQt
+          Z2xvYmFsLWR4Zi5qcyd9KTsKLy8gRXhhY3QgcHJvZHVjdGlvbiBlbnRpdHkgc2VyaWFsaXplcnMg
+          YW5kIEFTQ0lJIGhlbHBlcnMuCnZtLnJ1bkluQ29udGV4dChzbGljZUJldHdlZW4oJ2Z1bmN0aW9u
+          IGFzY2lpTGF5ZXJOYW1lKG5hbWUpJywgJ2Z1bmN0aW9uIGJ1aWxkUjEyRnJvbUVudGl0aWVzJyks
+          IGN0eCwge2ZpbGVuYW1lOidzdXJ2ZXlxdWFudC1lbnRpdHktaGVscGVycy5qcyd9KTsKdm0ucnVu
+          SW5Db250ZXh0KHNsaWNlQmV0d2VlbignZnVuY3Rpb24gc2FmZU51bSh2KScsICdmdW5jdGlvbiBi
+          dWlsZFIxMkZyb21FbnRpdGllcycpLCBjdHgsIHtmaWxlbmFtZTonc3VydmV5cXVhbnQtcjEyLXNl
+          cmlhbGl6ZXIuanMnfSwpOwovLyBUaGUgcHJvZHVjdGlvbiBwb2ludCBleHBvcnRlciB1c2VzIHRo
+          ZXNlIGxvY2FsIHV0aWxpdHkgZnVuY3Rpb25zIGluc2lkZSBpdHMgYWRkZW5kdW0gY2xvc3VyZS4K
+          Y29uc3QgYWNpID0gc2xpY2VCZXR3ZWVuKCcgZnVuY3Rpb24gYWNpQ29sb3IoaGV4KScsICcgZnVu
+          Y3Rpb24gZHhmRXNjKHMpJyk7CmNvbnN0IHBvaW50QnVpbGRlciA9IHNsaWNlQmV0d2VlbignIGZ1
+          bmN0aW9uIGJ1aWxkUG9pbnRBbm5vdGF0aW9uRW50aXRpZXMoJywgJyBhc3luYyBmdW5jdGlvbiBl
+          eHBvcnRCb2FyZER4ZigpJyk7CnZtLnJ1bkluQ29udGV4dChgY29uc3QgZm10PW49Pk51bWJlcihu
+          KS50b0ZpeGVkKDQpLnJlcGxhY2UoL1xcLj8wKyQvLCcnKTtcbiR7YWNpfVxuJHtwb2ludEJ1aWxk
+          ZXJ9YCwgY3R4LCB7ZmlsZW5hbWU6J3N1cnZleXF1YW50LXBvaW50LWV4cG9ydC5qcyd9KTsKaWYg
+          KHR5cGVvZiBjdHguYnVpbGRCb2FyZER4ZkJ5dGVzICE9PSAnZnVuY3Rpb24nKSB0aHJvdyBuZXcg
+          RXJyb3IoJ1Byb2R1Y3Rpb24gYnVpbGRCb2FyZER4ZkJ5dGVzIG5vdCBsb2FkZWQnKTsKZnVuY3Rp
+          b24gcmF3KHBhdGgsIG91dHB1dCwgcG9pbnRzLCBzZXR0aW5ncykgewogIGNvbnN0IGlucHV0ID0g
+          bmV3IFVpbnQ4QXJyYXkoZnMucmVhZEZpbGVTeW5jKHBhdGgpKTsKICBjb25zdCBiZWZvcmUgPSBC
+          dWZmZXIuZnJvbShpbnB1dCk7CiAgY29uc3QgcmVzdWx0ID0gY3R4LmJ1aWxkQm9hcmREeGZCeXRl
+          cyhpbnB1dCwgcG9pbnRzLCBzZXR0aW5ncyk7CiAgaWYgKCEocmVzdWx0IGluc3RhbmNlb2YgVWlu
+          dDhBcnJheSkgfHwgcmVzdWx0Lmxlbmd0aCA8PSBpbnB1dC5sZW5ndGgpIHRocm93IG5ldyBFcnJv
+          cihgTm8gb3V0cHV0IERYRiBlbWl0dGVkIGZvciAke3BhdGh9YCk7CiAgZnMud3JpdGVGaWxlU3lu
+          YyhvdXRwdXQsIEJ1ZmZlci5mcm9tKHJlc3VsdCkpOwogIGNvbnN0IHNyYyA9IGJlZm9yZS50b1N0
+          cmluZygnbGF0aW4xJyksIGRzdCA9IEJ1ZmZlci5mcm9tKHJlc3VsdCkudG9TdHJpbmcoJ2xhdGlu
+          MScpOwogIGNvbnN0IG1hcmtlciA9IC9eXHMqMFxzKlxyP1xuU0VDVElPTlxzKlxyP1xuXHMqMlxz
+          KlxyP1xuRU5USVRJRVNccypccj9cbi9nbTsKICBjb25zdCBtMSA9IG1hcmtlci5leGVjKHNyYyks
+          IG0yID0gbWFya2VyLmV4ZWMoZHN0KTsKICBpZiAoIW0xIHx8ICFtMikgdGhyb3cgbmV3IEVycm9y
+          KGBFTlRJVElFUyBzZWN0aW9uIG1pc3NpbmcgZm9yICR7cGF0aH1gKTsKICBjb25zdCBib2R5U3Rh
+          cnQxID0gbTEuaW5kZXggKyBtMVswXS5sZW5ndGgsIGJvZHlTdGFydDIgPSBtMi5pbmRleCArIG0y
+          WzBdLmxlbmd0aDsKICBjb25zdCBlbmRNYXRjaCA9IC9eXHMqMFxzKlxyP1xuRU5EU0VDXHMqJC9n
+          bTsgZW5kTWF0Y2gubGFzdEluZGV4ID0gYm9keVN0YXJ0MTsgY29uc3QgZW5kMU1hdGNoID0gZW5k
+          TWF0Y2guZXhlYyhzcmMpOyBjb25zdCBlbmQxID0gZW5kMU1hdGNoID8gZW5kMU1hdGNoLmluZGV4
+          IDogLTE7CiAgaWYgKGVuZDEgPCAwKSB0aHJvdyBuZXcgRXJyb3IoYE9yaWdpbmFsIEVOVElUSUVT
+          IEVORFNFQyBtaXNzaW5nOiAke3BhdGh9YCk7CiAgY29uc3Qgb3JpZ2luYWxCb2R5ID0gc3JjLnNs
+          aWNlKGJvZHlTdGFydDEsIGVuZDEpOwogIGlmICghZHN0LnNsaWNlKGJvZHlTdGFydDIpLnN0YXJ0
+          c1dpdGgob3JpZ2luYWxCb2R5KSkgdGhyb3cgbmV3IEVycm9yKGBPcmlnaW5hbCBFTlRJVElFUyBy
+          ZWNvcmRzIHdlcmUgbW9kaWZpZWQvcmVvcmRlcmVkOiAke3BhdGh9YCk7CiAgaWYgKChzcmMuaW5j
+          bHVkZXMoJ0JMT0NLX1JFQ09SRCcpICE9PSBkc3QuaW5jbHVkZXMoJ0JMT0NLX1JFQ09SRCcpKSkg
+          dGhyb3cgbmV3IEVycm9yKGBCTE9DS19SRUNPUkQgcHJlc2VuY2UgY2hhbmdlZDogJHtwYXRofWAp
+          OwogIGlmICghZHN0LmluY2x1ZGVzKCdTVVJWRVlfUE9JTlRTJykgfHwgIWRzdC5pbmNsdWRlcygn
+          U1VSVkVZX0xBQkVMUycpKSB0aHJvdyBuZXcgRXJyb3IoYFBvaW50IGxheWVycyBtaXNzaW5nOiAk
+          e3BhdGh9YCk7CiAgZm9yIChjb25zdCBwIG9mIHBvaW50cykgeyBjb25zdCBsYWJlbD1zZXR0aW5n
+          cy5sYWJlbE1vZGU9PT0neHknP2BYPSR7TnVtYmVyKHAuZWFzdGluZykudG9GaXhlZCg0KS5yZXBs
+          YWNlKC9cLj8wKyQvLCcnKX0gWT0ke051bWJlcihwLm5vcnRoaW5nKS50b0ZpeGVkKDQpLnJlcGxh
+          Y2UoL1wuPzArJC8sJycpfWA6U3RyaW5nKHAuaWQpOyBpZiAoIWRzdC5pbmNsdWRlcyhsYWJlbCkp
+          IHRocm93IG5ldyBFcnJvcihgUG9pbnQgbGFiZWwgbWlzc2luZyAoJHtsYWJlbH0pOiAke3BhdGh9
+          YCk7IH0KICBjb25zb2xlLmxvZyhgUEFTUyBWMjA1IGV4YWN0IHByb2R1Y3Rpb24gZXhwb3J0ZXI6
+          ICR7cGF0aH0gLT4gJHtvdXRwdXR9OyAke2lucHV0Lmxlbmd0aH0gLT4gJHtyZXN1bHQubGVuZ3Ro
+          fSBieXRlczsgb3JpZ2luYWwgRU5USVRJRVMgcHJlc2VydmVkIGFzIGV4YWN0IHByZWZpeGApOwp9
+          CmNvbnN0IHNldHRpbmdzID0ge21hcmtlclNpemU6MC4xNSx0ZXh0U2l6ZTowLjI1LG1hcmtlclN0
+          eWxlOidjaXJjbGUnLG1hcmtlckNvbG9yOicjZmYwMDAwJyx0ZXh0Q29sb3I6JyMwMDAwZmYnLGxh
+          YmVsTW9kZTonaWQnfTsKcmF3KG1vZGVybkluLCBtb2Rlcm5PdXQsIFsKICB7aWQ6JzQ0JyxlYXN0
+          aW5nOjU3Njc5NC44MjE3LG5vcnRoaW5nOjg1ODI2MC41MDU1LGVsZXZhdGlvbjowfSwKICB7aWQ6
+          JzQ1JyxlYXN0aW5nOjU3Njg0Ny4zNjU1LG5vcnRoaW5nOjg1ODMxMi44MjU3LGVsZXZhdGlvbjow
+          fQpdLCBzZXR0aW5ncyk7CnJhdyhsZWdhY3lJbiwgbGVnYWN5T3V0LCBbCiAge2lkOic3JyxlYXN0
+          aW5nOjEyMzQuNSxub3J0aGluZzo1Njc4LjI1LGVsZXZhdGlvbjoxMi4zfQpdLCB7Li4uc2V0dGlu
+          Z3MsbWFya2VyU3R5bGU6J3NxdWFyZSd9KTsKcmF3KG1vZGVybkluLCBtb2Rlcm5PdXQucmVwbGFj
+          ZSgnbW9kZXJuX291dC5keGYnLCdtb2Rlcm5fY3Jvc3MuZHhmJyksIFsKICB7aWQ6J1hZMScsZWFz
+          dGluZzo1MDAuMjUsbm9ydGhpbmc6NzAwLjc1LGVsZXZhdGlvbjoxLjV9Cl0sIHsuLi5zZXR0aW5n
+          cyxtYXJrZXJTdHlsZTonY3Jvc3MnLGxhYmVsTW9kZToneHknfSk7CmNvbnNvbGUubG9nKCdQQVNT
+          IFYyMDU6IG1vZGVybiBCTE9DS19SRUNPUkQgRFhGIGFuZCBsZWdhY3kgUjEyIERYRiBib3RoIGV4
+          cG9ydCB3aXRob3V0IGNyb3NzLXZlcnNpb24gdGFibGUgbWVyZ2UnKTsK
+          """,
+          "make_v205_fixtures.py": """
+          ZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCmltcG9ydCBlemR4ZgpST09UID0gUGF0aChfX2ZpbGVf
+          XykucmVzb2x2ZSgpLnBhcmVudAoKIyBNb2Rlcm4gZHJhd2luZyB3aXRoIEJMT0NLX1JFQ09SRCwg
+          bXVsdGlwbGUgZ2VvbWV0cnkgdHlwZXMsIGEgYmxvY2sgcmVmZXJlbmNlLAojIHRleHQsIGEgaGF0
+          Y2gsIGFuZCBleGlzdGluZyBsYXllcnMgd2l0aCBub24tZGVmYXVsdCBhdHRyaWJ1dGVzLgptb2Rl
+          cm4gPSBlemR4Zi5uZXcoJ1IyMDE4JykKbW9kZXJuLmhlYWRlclsnJElOU1VOSVRTJ10gPSA2CmZv
+          ciBuYW1lLCBjb2xvciBpbiBbKCdXQUxMUycsIDcpLCAoJ0dSSUQnLCAzKSwgKCdURVhUUycsIDUp
+          XToKICAgIG1vZGVybi5sYXllcnMubmV3KG5hbWUsIGR4ZmF0dHJpYnM9eydjb2xvcic6IGNvbG9y
+          fSkKbXMgPSBtb2Rlcm4ubW9kZWxzcGFjZSgpCm1zLmFkZF9saW5lKCgxMDAsIDIwMCwgMCksICgx
+          MTAsIDIwMCwgMCksIGR4ZmF0dHJpYnM9eydsYXllcic6ICdXQUxMUycsICdjb2xvcic6IDJ9KQpt
+          cy5hZGRfYXJjKCgxMDUsIDIwNSksIDUsIDEwLCAxNzUsIGR4ZmF0dHJpYnM9eydsYXllcic6ICdH
+          UklEJ30pCm1zLmFkZF9sd3BvbHlsaW5lKFsoMTAwLCAyMDApLCAoMTEwLCAyMDApLCAoMTEwLCAy
+          MTApLCAoMTAwLCAyMTApXSwgY2xvc2U9VHJ1ZSwgZHhmYXR0cmlicz17J2xheWVyJzogJ1dBTExT
+          J30pCm1zLmFkZF9jaXJjbGUoKDEwNSwgMjA1KSwgMiwgZHhmYXR0cmlicz17J2xheWVyJzogJ0dS
+          SUQnfSkKbXMuYWRkX3RleHQoJ09SSUdJTkFMIExBQkVMJywgZHhmYXR0cmlicz17J2hlaWdodCc6
+          IDAuOCwgJ2xheWVyJzogJ1RFWFRTJywgJ2NvbG9yJzogNH0pLnNldF9wbGFjZW1lbnQoKDEwMSwg
+          MjA3KSkKbXMuYWRkX210ZXh0KCdNVUxUSVxcUCBMSU5FJywgZHhmYXR0cmlicz17J2NoYXJfaGVp
+          Z2h0JzogMC42LCAnbGF5ZXInOiAnVEVYVFMnfSkKYmxvY2sgPSBtb2Rlcm4uYmxvY2tzLm5ldygn
+          VEVTVF9CTE9DSycpCmJsb2NrLmFkZF9saW5lKCgwLCAwKSwgKDIsIDIpLCBkeGZhdHRyaWJzPXsn
+          bGF5ZXInOiAnV0FMTFMnfSkKbXMuYWRkX2Jsb2NrcmVmKCdURVNUX0JMT0NLJywgKDEyMCwgMjIw
+          KSwgZHhmYXR0cmlicz17J2xheWVyJzogJ0dSSUQnfSkKaGF0Y2ggPSBtcy5hZGRfaGF0Y2goY29s
+          b3I9NiwgZHhmYXR0cmlicz17J2xheWVyJzogJ1dBTExTJ30pCmhhdGNoLnBhdGhzLmFkZF9wb2x5
+          bGluZV9wYXRoKFsoMTAwLCAyMjApLCAoMTA1LCAyMjApLCAoMTA1LCAyMjUpLCAoMTAwLCAyMjUp
+          XSwgaXNfY2xvc2VkPVRydWUpCm1vZGVybi5zYXZlYXMoUk9PVCAvICdtb2Rlcm5fcjIwMTguZHhm
+          JykKCiMgTGVnYWN5IFIxMiBkcmF3aW5nIHdpdGhvdXQgYSBCTE9DS19SRUNPUkQgdGFibGUuCmxl
+          Z2FjeSA9IGV6ZHhmLm5ldygnUjEyJykKbGVnYWN5LmxheWVycy5uZXcoJ1dBTExTJywgZHhmYXR0
+          cmlicz17J2NvbG9yJzogN30pCmxlZ2FjeS5sYXllcnMubmV3KCdURVhUUycsIGR4ZmF0dHJpYnM9
+          eydjb2xvcic6IDR9KQpscyA9IGxlZ2FjeS5tb2RlbHNwYWNlKCkKbHMuYWRkX2xpbmUoKDAsIDAp
+          LCAoMTAsIDApLCBkeGZhdHRyaWJzPXsnbGF5ZXInOiAnV0FMTFMnfSkKbHMuYWRkX2FyYygoNSwg
+          NSksIDMsIDE1LCAxNjAsIGR4ZmF0dHJpYnM9eydsYXllcic6ICdXQUxMUyd9KQpscy5hZGRfY2ly
+          Y2xlKCg1LCA1KSwgMSwgZHhmYXR0cmlicz17J2xheWVyJzogJ1dBTExTJ30pCmxzLmFkZF90ZXh0
+          KCdSMTIgT1JJR0lOQUwnLCBkeGZhdHRyaWJzPXsnaGVpZ2h0JzogMC41LCAnbGF5ZXInOiAnVEVY
+          VFMnfSkuc2V0X3BsYWNlbWVudCgoMSwgMikpCmxzLmFkZF9wb2x5bGluZTJkKFsoMCwgMCksICgx
+          MCwgMCksICgxMCwgMTApLCAoMCwgMTApXSwgY2xvc2U9VHJ1ZSwgZHhmYXR0cmlicz17J2xheWVy
+          JzogJ1dBTExTJ30pCmxlZ2FjeS5zYXZlYXMoUk9PVCAvICdsZWdhY3lfcjEyLmR4ZicpCgpmb3Ig
+          bmFtZSBpbiAoJ21vZGVybl9yMjAxOC5keGYnLCAnbGVnYWN5X3IxMi5keGYnKToKICAgIGRvYyA9
+          IGV6ZHhmLnJlYWRmaWxlKFJPT1QgLyBuYW1lKQogICAgYXVkaXQgPSBkb2MuYXVkaXQoKQogICAg
+          aWYgYXVkaXQuZXJyb3JzIG9yIGF1ZGl0LmZpeGVzOgogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQo
+          ZidHZW5lcmF0ZWQgaW5wdXQgZml4dHVyZSBpcyBpbnZhbGlkOiB7bmFtZX0sIGVycm9ycz17bGVu
+          KGF1ZGl0LmVycm9ycyl9LCBmaXhlcz17bGVuKGF1ZGl0LmZpeGVzKX0nKQogICAgcHJpbnQoZidQ
+          QVNTIGZpeHR1cmU6IHtuYW1lfTsgQUNBRFZFUj17ZG9jLmR4ZnZlcnNpb259OyBtb2RlbHNwYWNl
+          IGVudGl0aWVzPXtsZW4oZG9jLm1vZGVsc3BhY2UoKSl9JykK
+          """,
+          "audit_v205_outputs.py": """
+          ZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCmZyb20gY29sbGVjdGlvbnMgaW1wb3J0IENvdW50ZXIK
+          aW1wb3J0IGV6ZHhmClJPT1QgPSBQYXRoKF9fZmlsZV9fKS5yZXNvbHZlKCkucGFyZW50CkNBU0VT
+          ID0gWwogICAgKCdtb2Rlcm5fcjIwMTguZHhmJywgJ21vZGVybl9vdXQuZHhmJywgOCwgMTQsIFRy
+          dWUpLAogICAgKCdsZWdhY3lfcjEyLmR4ZicsICdsZWdhY3lfb3V0LmR4ZicsIDUsIDExLCBGYWxz
+          ZSksCiAgICAoJ21vZGVybl9yMjAxOC5keGYnLCAnbW9kZXJuX2Nyb3NzLmR4ZicsIDgsIDEyLCBU
+          cnVlKSwKXQoKZGVmIGF1ZGl0X2ZpbGUocGF0aDogUGF0aCk6CiAgICBkb2MgPSBlemR4Zi5yZWFk
+          ZmlsZShwYXRoKQogICAgYXVkaXQgPSBkb2MuYXVkaXQoKQogICAgaWYgYXVkaXQuZXJyb3JzIG9y
+          IGF1ZGl0LmZpeGVzOgogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoZidEWEYgYXVkaXQgZmFpbGVk
+          OiB7cGF0aC5uYW1lfTogZXJyb3JzPXtsZW4oYXVkaXQuZXJyb3JzKX0gZml4ZXM9e2xlbihhdWRp
+          dC5maXhlcyl9JykKICAgIHJvdW5kdHJpcCA9IHBhdGgud2l0aF9uYW1lKHBhdGguc3RlbSArICdf
+          Uk9VTkRUUklQLmR4ZicpCiAgICBkb2Muc2F2ZWFzKHJvdW5kdHJpcCkKICAgIHJlb3BlbmVkID0g
+          ZXpkeGYucmVhZGZpbGUocm91bmR0cmlwKQogICAgYXVkaXQyID0gcmVvcGVuZWQuYXVkaXQoKQog
+          ICAgaWYgYXVkaXQyLmVycm9ycyBvciBhdWRpdDIuZml4ZXM6CiAgICAgICAgcmFpc2UgU3lzdGVt
+          RXhpdChmJ0RYRiByb3VuZC10cmlwIGZhaWxlZDoge3BhdGgubmFtZX06IGVycm9ycz17bGVuKGF1
+          ZGl0Mi5lcnJvcnMpfSBmaXhlcz17bGVuKGF1ZGl0Mi5maXhlcyl9JykKICAgIHJldHVybiBkb2MK
+          CmZvciBzb3VyY2VfbmFtZSwgb3V0cHV0X25hbWUsIGV4cGVjdGVkX2JlZm9yZSwgZXhwZWN0ZWRf
+          YWZ0ZXIsIGlzX21vZGVybiBpbiBDQVNFUzoKICAgIHNyYyA9IGV6ZHhmLnJlYWRmaWxlKFJPT1Qg
+          LyBzb3VyY2VfbmFtZSkKICAgIG91dCA9IGF1ZGl0X2ZpbGUoUk9PVCAvIG91dHB1dF9uYW1lKQog
+          ICAgaWYgbGVuKHNyYy5tb2RlbHNwYWNlKCkpICE9IGV4cGVjdGVkX2JlZm9yZSBvciBsZW4ob3V0
+          Lm1vZGVsc3BhY2UoKSkgIT0gZXhwZWN0ZWRfYWZ0ZXI6CiAgICAgICAgcmFpc2UgU3lzdGVtRXhp
+          dChmJ1VuZXhwZWN0ZWQgbW9kZWxzcGFjZSBlbnRpdHkgY291bnQ6IHtzb3VyY2VfbmFtZX0tPntv
+          dXRwdXRfbmFtZX06IHtsZW4oc3JjLm1vZGVsc3BhY2UoKSl9LT57bGVuKG91dC5tb2RlbHNwYWNl
+          KCkpfScpCgogICAgIyBFdmVyeSBwcmUtZXhpc3RpbmcgZW50aXR5IGhhbmRsZSBtdXN0IHN0aWxs
+          IHJlZmVyZW5jZSB0aGUgc2FtZSBlbnRpdHkgdHlwZSwKICAgICMgaW5jbHVkaW5nIGVudGl0aWVz
+          IHN0b3JlZCBpbiBibG9jayBkZWZpbml0aW9ucywgbm90IG9ubHkgbW9kZWwgc3BhY2UuCiAgICBs
+          b3N0ID0gW10KICAgIGlmIHNyYy5keGZ2ZXJzaW9uICE9ICdBQzEwMDknOgogICAgICAgIGZvciBo
+          YW5kbGUsIGVudGl0eSBpbiBzcmMuZW50aXR5ZGIuaXRlbXMoKToKICAgICAgICAgICAgaWYgbm90
+          IGVudGl0eSBvciBub3QgZW50aXR5LmlzX2FsaXZlIG9yIGVudGl0eS5keGZ0eXBlKCkgPT0gJ1NF
+          UUVORCc6CiAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICBvdXRfZW50aXR5ID0g
+          b3V0LmVudGl0eWRiLmdldChoYW5kbGUpCiAgICAgICAgICAgIGlmIG91dF9lbnRpdHkgaXMgTm9u
+          ZSBvciBub3Qgb3V0X2VudGl0eS5pc19hbGl2ZSBvciBvdXRfZW50aXR5LmR4ZnR5cGUoKSAhPSBl
+          bnRpdHkuZHhmdHlwZSgpOgogICAgICAgICAgICAgICAgbG9zdC5hcHBlbmQoKGhhbmRsZSwgZW50
+          aXR5LmR4ZnR5cGUoKSwgb3V0X2VudGl0eS5keGZ0eXBlKCkgaWYgb3V0X2VudGl0eSBlbHNlIE5v
+          bmUpKQogICAgICAgIGlmIGxvc3Q6CiAgICAgICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoZidPcmln
+          aW5hbCBlbnRpdHkgaGFuZGxlcy90eXBlcyBjaGFuZ2VkIGluIHtvdXRwdXRfbmFtZX06IHtsb3N0
+          Wzo4XX0nKQogICAgZWxzZToKICAgICAgICBvcmlnaW5hbCA9IGxpc3Qoc3JjLm1vZGVsc3BhY2Uo
+          KSkKICAgICAgICBleHBvcnRlZCA9IGxpc3Qob3V0Lm1vZGVsc3BhY2UoKSlbOmxlbihvcmlnaW5h
+          bCldCiAgICAgICAgaWYgWyhlLmR4ZnR5cGUoKSwgZS5keGYubGF5ZXIpIGZvciBlIGluIG9yaWdp
+          bmFsXSAhPSBbKGUuZHhmdHlwZSgpLCBlLmR4Zi5sYXllcikgZm9yIGUgaW4gZXhwb3J0ZWRdOgog
+          ICAgICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KGYnTGVnYWN5IG9yaWdpbmFsIGVudGl0eSBzZXF1
+          ZW5jZSBjaGFuZ2VkIGluIHtvdXRwdXRfbmFtZX0nKQoKICAgICMgRXZlcnkgb3JpZ2luYWwgbGF5
+          ZXIgcmVtYWlucyB3aXRoIHByZWNpc2VseSB0aGUgc2FtZSBEWEYgYXR0cmlidXRlcy4KICAgIGZv
+          ciBsYXllciBpbiBzcmMubGF5ZXJzOgogICAgICAgIGlmIGxheWVyLmR4Zi5uYW1lIG5vdCBpbiBv
+          dXQubGF5ZXJzOgogICAgICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KGYnT3JpZ2luYWwgbGF5ZXIg
+          bWlzc2luZzoge2xheWVyLmR4Zi5uYW1lfSBpbiB7b3V0cHV0X25hbWV9JykKICAgICAgICBpZiB7
+          azp2IGZvciBrLHYgaW4gbGF5ZXIuZHhmLmFsbF9leGlzdGluZ19keGZfYXR0cmlicygpLml0ZW1z
+          KCkgaWYgayBub3QgaW4gKCdoYW5kbGUnLCdvd25lcicsJ21hdGVyaWFsX2hhbmRsZScsJ3Bsb3Rz
+          dHlsZV9oYW5kbGUnKX0gIT0ge2s6diBmb3Igayx2IGluIG91dC5sYXllcnMuZ2V0KGxheWVyLmR4
+          Zi5uYW1lKS5keGYuYWxsX2V4aXN0aW5nX2R4Zl9hdHRyaWJzKCkuaXRlbXMoKSBpZiBrIG5vdCBp
+          biAoJ2hhbmRsZScsJ293bmVyJywnbWF0ZXJpYWxfaGFuZGxlJywncGxvdHN0eWxlX2hhbmRsZScp
+          fToKICAgICAgICAgICAgcmFpc2UgU3lzdGVtRXhpdChmJ09yaWdpbmFsIGxheWVyIGF0dHJpYnV0
+          ZXMgY2hhbmdlZDoge2xheWVyLmR4Zi5uYW1lfSBpbiB7b3V0cHV0X25hbWV9JykKICAgIGZvciB0
+          YWJsZV9uYW1lIGluICgnbGluZXR5cGVzJywgJ3N0eWxlcycsICdkaW1zdHlsZXMnLCAndmlld3Mn
+          LCAnYXBwaWRzJywgJ3VjcycpOgogICAgICAgIHNvdXJjZV90YWJsZSA9IGdldGF0dHIoc3JjLCB0
+          YWJsZV9uYW1lKQogICAgICAgIG91dHB1dF90YWJsZSA9IGdldGF0dHIob3V0LCB0YWJsZV9uYW1l
+          KQogICAgICAgIGZvciByZWNvcmQgaW4gc291cmNlX3RhYmxlOgogICAgICAgICAgICBuYW1lID0g
+          Z2V0YXR0cihyZWNvcmQuZHhmLCAnbmFtZScsIE5vbmUpCiAgICAgICAgICAgIGlmIG5hbWUgYW5k
+          IG5hbWUgaW4gb3V0cHV0X3RhYmxlOgogICAgICAgICAgICAgICAgaWYge2s6diBmb3Igayx2IGlu
+          IHJlY29yZC5keGYuYWxsX2V4aXN0aW5nX2R4Zl9hdHRyaWJzKCkuaXRlbXMoKSBpZiBrIG5vdCBp
+          biAoJ2hhbmRsZScsJ293bmVyJywnbWF0ZXJpYWxfaGFuZGxlJywncGxvdHN0eWxlX2hhbmRsZScp
+          fSAhPSB7azp2IGZvciBrLHYgaW4gb3V0cHV0X3RhYmxlLmdldChuYW1lKS5keGYuYWxsX2V4aXN0
+          aW5nX2R4Zl9hdHRyaWJzKCkuaXRlbXMoKSBpZiBrIG5vdCBpbiAoJ2hhbmRsZScsJ293bmVyJywn
+          bWF0ZXJpYWxfaGFuZGxlJywncGxvdHN0eWxlX2hhbmRsZScpfToKICAgICAgICAgICAgICAgICAg
+          ICByYWlzZSBTeXN0ZW1FeGl0KGYne3RhYmxlX25hbWV9IHJlY29yZCBjaGFuZ2VkOiB7bmFtZX0g
+          aW4ge291dHB1dF9uYW1lfScpCiAgICAgICAgICAgIGVsaWYgbmFtZToKICAgICAgICAgICAgICAg
+          IHJhaXNlIFN5c3RlbUV4aXQoZid7dGFibGVfbmFtZX0gcmVjb3JkIG1pc3Npbmc6IHtuYW1lfSBp
+          biB7b3V0cHV0X25hbWV9JykKCiAgICBzb3VyY2VfYmxvY2tzID0gc2V0KHNyYy5ibG9ja3MuYmxv
+          Y2tfbmFtZXMoKSkKICAgIG91dHB1dF9ibG9ja3MgPSBzZXQob3V0LmJsb2Nrcy5ibG9ja19uYW1l
+          cygpKQogICAgaWYgbm90IHNvdXJjZV9ibG9ja3MuaXNzdWJzZXQob3V0cHV0X2Jsb2Nrcyk6CiAg
+          ICAgICAgcmFpc2UgU3lzdGVtRXhpdChmJ09yaWdpbmFsIGJsb2NrIGRlZmluaXRpb25zIG1pc3Np
+          bmcgaW4ge291dHB1dF9uYW1lfToge3NvdXJjZV9ibG9ja3Mtb3V0cHV0X2Jsb2Nrc30nKQogICAg
+          Zm9yIGJsb2NrX25hbWUgaW4gc291cmNlX2Jsb2NrczoKICAgICAgICBpZiBibG9ja19uYW1lLnVw
+          cGVyKCkucmVwbGFjZSgnICcsICdfJykgaW4gKCcqTU9ERUxfU1BBQ0UnLCAnKlBBUEVSX1NQQUNF
+          Jyk6CiAgICAgICAgICAgIGNvbnRpbnVlICAjIG1vZGVsL3BhcGVyLXNwYWNlIGJsb2NrIHJlY29y
+          ZCByZWNlaXZlcyB0aGUgYWRkZWQgbW9kZWxzcGFjZSBlbnRpdGllcwogICAgICAgIGEgPSBzcmMu
+          YmxvY2tzLmdldChibG9ja19uYW1lKQogICAgICAgIGIgPSBvdXQuYmxvY2tzLmdldChibG9ja19u
+          YW1lKQogICAgICAgIGFoID0gWyhlLmR4Zi5oYW5kbGUsIGUuZHhmdHlwZSgpKSBmb3IgZSBpbiBh
+          XQogICAgICAgIGJoID0gWyhlLmR4Zi5oYW5kbGUsIGUuZHhmdHlwZSgpKSBmb3IgZSBpbiBiXQog
+          ICAgICAgIGlmIGFoICE9IGJoOgogICAgICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KGYnQmxvY2sg
+          ZGVmaW5pdGlvbiBjaGFuZ2VkOiB7YmxvY2tfbmFtZX0gaW4ge291dHB1dF9uYW1lfScpCgogICAg
+          c3JjX2hhc19ibG9ja19yZWNvcmRzID0gJ0JMT0NLX1JFQ09SRCcgaW4gKFJPT1QgLyBzb3VyY2Vf
+          bmFtZSkucmVhZF90ZXh0KGVuY29kaW5nPSdjcDEyNTInKQogICAgb3V0X2hhc19ibG9ja19yZWNv
+          cmRzID0gJ0JMT0NLX1JFQ09SRCcgaW4gKFJPT1QgLyBvdXRwdXRfbmFtZSkucmVhZF90ZXh0KGVu
+          Y29kaW5nPSdjcDEyNTInKQogICAgaWYgc3JjX2hhc19ibG9ja19yZWNvcmRzICE9IG91dF9oYXNf
+          YmxvY2tfcmVjb3JkczoKICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KGYnQkxPQ0tfUkVDT1JEIHRh
+          YmxlIHByZXNlbmNlIGNoYW5nZWQgaW4ge291dHB1dF9uYW1lfScpCiAgICBpZiBpc19tb2Rlcm4g
+          YW5kIG5vdCBvdXRfaGFzX2Jsb2NrX3JlY29yZHM6CiAgICAgICAgcmFpc2UgU3lzdGVtRXhpdChm
+          J01vZGVybiBCTE9DS19SRUNPUkQgdGFibGUgbWlzc2luZyBpbiB7b3V0cHV0X25hbWV9JykKICAg
+          IGlmICdTVVJWRVlfUE9JTlRTJyBub3QgaW4gb3V0LmxheWVycyBvciAnU1VSVkVZX0xBQkVMUycg
+          bm90IGluIG91dC5sYXllcnM6CiAgICAgICAgcmFpc2UgU3lzdGVtRXhpdChmJ0Fubm90YXRpb24g
+          bGF5ZXJzIG1pc3NpbmcgaW4ge291dHB1dF9uYW1lfScpCiAgICBhZGRlZCA9IFtlIGZvciBlIGlu
+          IG91dC5tb2RlbHNwYWNlKCkgaWYgZS5keGYuaGFuZGxlIG5vdCBpbiB7eC5keGYuaGFuZGxlIGZv
+          ciB4IGluIHNyYy5tb2RlbHNwYWNlKCl9XQogICAgaWYgbm90IGFkZGVkOgogICAgICAgIHJhaXNl
+          IFN5c3RlbUV4aXQoZidObyBwb2ludCBhbm5vdGF0aW9uIGVudGl0aWVzIGFkZGVkIGluIHtvdXRw
+          dXRfbmFtZX0nKQogICAgcHJpbnQoZidQQVNTIHtvdXRwdXRfbmFtZX06IGF1ZGl0ICsgcm91bmQt
+          dHJpcDsgb3JpZ2luYWwgaGFuZGxlcz17bGVuKFtlIGZvciBlIGluIHNyYy5lbnRpdHlkYi52YWx1
+          ZXMoKSBpZiBlIGFuZCBlLmlzX2FsaXZlXSl9IHByZXNlcnZlZDsgbW9kZWxzcGFjZT17bGVuKHNy
+          Yy5tb2RlbHNwYWNlKCkpfS0+e2xlbihvdXQubW9kZWxzcGFjZSgpKX07IGFkZGVkPXtDb3VudGVy
+          KGUuZHhmdHlwZSgpIGZvciBlIGluIGFkZGVkKX07IG9yaWdpbmFsIGxheWVycy90YWJsZXMvYmxv
+          Y2tzIHVuY2hhbmdlZCcpCnByaW50KCdQQVNTIFYyMDUgRFhGIHN0cnVjdHVyYWwgcHJlc2VydmF0
+          aW9uIHN1aXRlJykK
+          """,
+          }
+          root = Path(os.environ["RUNNER_TEMP"])
+          target = root / "v205-inputs"
+          target.mkdir(parents=True, exist_ok=True)
+          for name, content in files.items():
+              (target / name).write_bytes(base64.b64decode(content))
+          print("PASS embedded V205 patch and three regression scripts written")
+          PY
+          cp "$RUNNER_TEMP/v205-inputs/SurveyQuant_v1.0.205_DXF_PRESERVE_PATCH.py" "$V205_SOURCE_DIR/"
+          cp "$RUNNER_TEMP/v205-inputs/SurveyQuant_v1.0.205_DXF_PRESERVE_TEST.js" "$V205_SOURCE_DIR/"
+          cp "$RUNNER_TEMP/v205-inputs/make_v205_fixtures.py" "$V205_SOURCE_DIR/"
+          cp "$RUNNER_TEMP/v205-inputs/audit_v205_outputs.py" "$V205_SOURCE_DIR/"
+
+      - name: Apply V205 point export fix and verify modern plus R12 DXF
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$V205_SOURCE_DIR/SurveyQuant_v1.0.205_DXF_PRESERVE_PATCH.py" "$V205_SOURCE_DIR/index.html"
+          python3 "$V205_SOURCE_DIR/SurveyQuant_v1.0.205_DXF_PRESERVE_PATCH.py" "$V205_SOURCE_DIR/index.html" --check-only
+          python3 -m py_compile "$V205_SOURCE_DIR/SurveyQuant_v1.0.205_DXF_PRESERVE_PATCH.py"
+          node --check "$V205_SOURCE_DIR/SurveyQuant_v1.0.205_DXF_PRESERVE_TEST.js"
+          python3 -m pip install --disable-pip-version-check ezdxf==1.4.4
+          TEST="$RUNNER_TEMP/v205-tests"
+          mkdir -p "$TEST"
+          cp "$V205_SOURCE_DIR/make_v205_fixtures.py" "$TEST/"
+          cp "$V205_SOURCE_DIR/audit_v205_outputs.py" "$TEST/"
+          python3 "$TEST/make_v205_fixtures.py"
+          node "$V205_SOURCE_DIR/SurveyQuant_v1.0.205_DXF_PRESERVE_TEST.js" \
+            "$V205_SOURCE_DIR/index.html" \
+            "$TEST/modern_r2018.dxf" "$TEST/modern_out.dxf" \
+            "$TEST/legacy_r12.dxf" "$TEST/legacy_out.dxf"
+          python3 "$TEST/audit_v205_outputs.py"
+          python3 - "$V205_SOURCE_DIR/index.html" "$RUNNER_TEMP/v205-inline" <<'PY'
+          from pathlib import Path
+          import re, subprocess, sys
+          html = Path(sys.argv[1]).read_text(encoding="utf-8")
+          out = Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)
+          count = 0
+          for i, match in enumerate(re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>', html, re.I)):
+              attrs, body = match.group(1), match.group(2)
+              if not body.strip() or re.search(r'type\s*=\s*["\'](?:application/json|application/octet-stream|importmap)["\']', attrs, re.I):
+                  continue
+              script = out / f'inline-{i:04}.js'; script.write_text(body, encoding="utf-8")
+              result = subprocess.run(["node", "--check", str(script)], capture_output=True, text=True)
+              if result.returncode:
+                  raise SystemExit(f'Inline JS #{i} failed: {result.stderr}')
+              count += 1
+          if count < 6:
+              raise SystemExit(f'Expected at least 6 inline JS blocks, found {count}')
+          print(f'PASS inline JavaScript syntax: {count} blocks')
+          PY
+
+      - name: Set V205 package version and build unsigned APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V205_SOURCE_DIR/SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py" <<'PY'
+          from pathlib import Path
+          import re, sys
+          path = Path(sys.argv[1]); source = path.read_text(encoding="utf-8")
+          for key, value in [("OLD_NAME", "'1.0.204'"), ("NEW_NAME", "'1.0.205'"), ("NEW_CODE", "205")]:
+              pattern = re.compile(rf'(?m)^{key}\s*=\s*[^\r\n]+$')
+              matches = list(pattern.finditer(source))
+              if len(matches) != 1:
+                  raise SystemExit(f'Expected one {key} constant, found {len(matches)}')
+              source = pattern.sub(f'{key} = {value}', source, count=1)
+          path.write_text(source, encoding="utf-8")
+          compile(source, str(path), "exec")
+          print("PASS APK version constants: versionName=1.0.205, versionCode=205")
+          PY
+          python3 "$V205_SOURCE_DIR/SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py" \
+            --apk-input "$V205_BASE_APK" \
+            --apk-output "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_UNSIGNED.apk" \
+            --html-to-inject "$V205_SOURCE_DIR/index.html"
+          test -s "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_UNSIGNED.apk"
+          unzip -tq "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_UNSIGNED.apk"
+
+      - name: Verify original-byte exporter is packaged in APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_UNSIGNED.apk" <<'PY'
+          import re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              html = archive.read("assets/index.html").decode("utf-8")
+          start = html.find("function buildBoardDxfBytes(")
+          end = html.find("async function exportBoardDxf()", start)
+          if start < 0 or end < 0:
+              raise SystemExit("Packaged V205 board exporter not found")
+          exporter = html[start:end]
+          required = ["buildPointAnnotationEntities(points,settings)", "mergeProjectionDxfPreservingReference(boardBytes,additions)", "inspectPreservedReferenceDXF"]
+          missing = [item for item in required if item not in exporter]
+          if missing:
+              raise SystemExit("V205 byte-preserving exporter missing: " + ", ".join(missing))
+          if "CAD().mergeRawDxfBoards(boardBytes,ann)" in exporter or "annotationDxf(points,settings)" in exporter:
+              raise SystemExit("Old secondary AC1009 merge path is still active in point-board exporter")
+          print("PASS V205 APK contains direct-to-original-DXF annotation path; no secondary AC1009 merge")
+          PY
+
+      - name: Sign, align and verify V205 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SURVEYQUANT_KEYSTORE_BASE64" && test -n "$SURVEYQUANT_KEYSTORE_PASSWORD" && test -n "$SURVEYQUANT_KEY_ALIAS" && test -n "$SURVEYQUANT_KEY_PASSWORD"
+          SDK_ROOT="$(printenv ANDROID_HOME || printenv ANDROID_SDK_ROOT || printf /usr/local/lib/android/sdk)"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -print | sort -V | tail -n 1)"; fi
+          test -x "$SDKMANAGER"
+          set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null; set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "build-tools;35.0.0" >/dev/null
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$V205_RELEASE_DIR/SurveyQuant_v1.0.205_ALIGNED.apk"
+          FINAL="$V205_RELEASE_DIR/SurveyQuant_v1.0.205_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          "$SDK_ROOT/build-tools/35.0.0/zipalign" -f -p 4 "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" sign --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD --out "$FINAL" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$FINAL"
+          "$SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$FINAL" | grep -E "package: name=.*versionCode='205'.*versionName='1.0.205'"
+          unzip -tq "$FINAL"
+          rm -f "$ALIGNED" "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_UNSIGNED.apk"
+
+      - name: Package complete V205 source, test report and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$V205_RELEASE_DIR/README_V205_AR.md" <<'TXT'
+          SurveyQuant V1.0.205 | حفظ DXF مع الحفاظ على اللوحة الأصلية
+
+          الإصلاح:
+          - إلغاء إنشاء ملف علامات مستقل بصيغة AC1009 ثم دمجه مع ملف اللوحة.
+          - إضافة POINT/LINE/CIRCLE/TEXT وطبقات SURVEY_POINTS وSURVEY_LABELS مباشرة إلى بايتات DXF الأصلية.
+          - الإبقاء على سجلات ENTITIES الأصلية وترتيبها كما هي؛ في DXF الحديث تُضاف مقابض جديدة ويُحدّث HANDSEED، وتُضاف صفوف الطبقات الجديدة فقط عند الحاجة.
+          - عدم إعادة رسم أو استبدال الكيانات الأصلية داخل مسار حفظ لوحة النقاط.
+
+          الاختبارات الآلية:
+          - ملف AC1032 حديث يحتوي BLOCK_RECORD وLINE وARC وLWPOLYLINE وCIRCLE وTEXT وMTEXT وINSERT وHATCH.
+          - ملف R12 قديم لا يحتوي BLOCK_RECORD.
+          - اختبار أشكال العلامات circle/square/cross، وإخراج النص برقم النقطة أو X/Y.
+          - مقارنة أن محتوى ENTITIES الأصلي بقي بادئة بايتية مطابقة، ومراجعة مقابض الكيانات والطبقات والجداول والبلوكات الأصلية.
+          - ezdxf audit + حفظ/إعادة فتح للملفات الناتجة.
+
+          حدود الاختبار:
+          هذه اختبارات آلية على ملفات DXF تجريبية حديثة وقديمة، وليست تجربة على هاتف أندرويد ولا اختبارًا على ملف DWG خاص بالمستخدم. ملف DWG يحتاج أولًا إلى تحويله إلى DXF بواسطة محرك القراءة داخل التطبيق؛ حفظ V205 يحافظ على بايتات DXF الناتجة عن ذلك التحويل ثم يضيف النقاط.
+          TXT
+          rm -rf "$V205_SOURCE_DIR/__pycache__"
+          (cd "$V205_SOURCE_DIR" && zip -qr "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_FREE_SOURCE_PATCH.zip" .)
+          unzip -tq "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_FREE_SOURCE_PATCH.zip"
+          sha256sum "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_FREE_ANDROID.apk" "$V205_RELEASE_DIR/SurveyQuant_v1.0.205_FREE_SOURCE_PATCH.zip" > "$V205_RELEASE_DIR/SHA256SUMS.txt"
+          cat "$V205_RELEASE_DIR/SHA256SUMS.txt"
+
+      - name: Upload V205 APK and complete source patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.205-DXF-PRESERVE-EXPORT
+          path: |
+            ${{ runner.temp }}/v205-release/SurveyQuant_v1.0.205_FREE_ANDROID.apk
+            ${{ runner.temp }}/v205-release/SurveyQuant_v1.0.205_FREE_SOURCE_PATCH.zip
+            ${{ runner.temp }}/v205-release/README_V205_AR.md
+            ${{ runner.temp }}/v205-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
