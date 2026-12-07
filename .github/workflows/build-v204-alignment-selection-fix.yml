@@ -57,8 +57,12 @@ jobs:
           test -s "$SRC/index.html"
           test -s "$SRC/SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py"
           cp "$APK" "$OUT/SurveyQuant_v1.0.202_BASE.apk"
-          for f in V177_VECTOR_TEST.pdf V177_MERGED_BOARDS_TEST.dxf V177_ORIENTED_BOARD_TEST.dxf V177_ORIENTATION_BOARD_FILE_TEST.dxf V202_ORIENTED_SOURCE_TEST.dxf; do
-            test -s "$BASE/$f" || { echo "Missing V202 fixture: $f"; exit 1; }
+          # The PDF fixture is part of the V202 source patch, not the run artifact root.
+          test -s "$SRC/V177_VECTOR_TEST.pdf" || { echo "Missing V202 source fixture: V177_VECTOR_TEST.pdf"; exit 1; }
+          cp "$SRC/V177_VECTOR_TEST.pdf" "$OUT/V177_VECTOR_TEST.pdf"
+          # These DXF fixtures are uploaded as separate files in the V202 run artifact.
+          for f in V177_MERGED_BOARDS_TEST.dxf V177_ORIENTED_BOARD_TEST.dxf V177_ORIENTATION_BOARD_FILE_TEST.dxf V202_ORIENTED_SOURCE_TEST.dxf; do
+            test -s "$BASE/$f" || { echo "Missing V202 artifact fixture: $f"; exit 1; }
             cp "$BASE/$f" "$OUT/$f"
           done
           echo "V204_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
