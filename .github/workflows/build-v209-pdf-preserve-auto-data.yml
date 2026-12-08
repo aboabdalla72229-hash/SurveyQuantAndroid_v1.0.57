@@ -1,0 +1,208 @@
+name: Build SurveyQuant v1.0.209 PDF Preservation and Automatic Data Extraction
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-v209-pdf-preserve-auto-data.yml"
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: surveyquant-v209-pdf-preserve-auto-data
+  cancel-in-progress: false
+
+jobs:
+  build_v209:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python and Node
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download exact successful V206 base artifact by artifact ID
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$RUNNER_TEMP/v206-base"
+          SRC="$RUNNER_TEMP/v209-source"
+          KIT="$RUNNER_TEMP/v209-kit"
+          OUT="$RUNNER_TEMP/v209-release"
+          mkdir -p "$BASE" "$SRC" "$KIT" "$OUT"
+          test -s "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip"
+          unzip -tq "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip"
+          unzip -q "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip" -d "$KIT"
+          curl --fail --location --silent --show-error \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16061663588/zip" \
+            --output "$BASE/v206-artifact.zip"
+          unzip -tq "$BASE/v206-artifact.zip"
+          unzip -q "$BASE/v206-artifact.zip" -d "$BASE"
+          APK="$BASE/SurveyQuant_v1.0.206_FREE_ANDROID.apk"
+          SOURCE_ZIP="$BASE/SurveyQuant_v1.0.206_FREE_SOURCE_PATCH.zip"
+          test -s "$APK" && test -s "$SOURCE_ZIP"
+          unzip -tq "$SOURCE_ZIP"
+          unzip -q "$SOURCE_ZIP" -d "$SRC"
+          for f in SurveyQuant_v1.0.209_AUTOMATIC_DATA_CORE.js SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js SurveyQuant_v1.0.209_PDF_PRESERVE_TEST.js SurveyQuant_v1.0.209_INTEGRATION_TEST.js SurveyQuant_v1.0.209_APPLY_PATCH.py SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py; do
+            test -s "$KIT/$f"
+            cp "$KIT/$f" "$SRC/"
+          done
+          cp "$KIT/README_V209_EN.md" "$OUT/README_V209_EN.md"
+          cp "$APK" "$OUT/SurveyQuant_v1.0.206_BASE.apk"
+          echo "V209_BASE_APK=$APK" >> "$GITHUB_ENV"
+          echo "V209_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
+          echo "V209_RELEASE_DIR=$OUT" >> "$GITHUB_ENV"
+
+      - name: Apply V209 changes to the APK-bound V206 source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile \
+            "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_APPLY_PATCH.py" \
+            "$V209_SOURCE_DIR/SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py"
+          python3 "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_APPLY_PATCH.py" "$V209_SOURCE_DIR"
+          node --check "$V209_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE.js"
+          node --check "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_AUTOMATIC_DATA_CORE.js"
+          node --check "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js"
+          node --check "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_PDF_PRESERVE_TEST.js"
+          node --check "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_INTEGRATION_TEST.js"
+
+      - name: Run V209 automatic extraction, UI integration and PDF preservation tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js"
+          node "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_INTEGRATION_TEST.js" "$V209_SOURCE_DIR/index.html"
+          node "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_PDF_PRESERVE_TEST.js" "$V209_RELEASE_DIR/V209_OLE_FIXTURE.dxf"
+          python3 -m pip install --disable-pip-version-check ezdxf==1.4.4
+          python3 - "$V209_RELEASE_DIR/V209_OLE_FIXTURE.dxf" <<'PY'
+          import ezdxf,sys
+          doc=ezdxf.readfile(sys.argv[1])
+          entities=list(doc.modelspace())
+          if len(entities)<1 or any(e.dxftype()!='OLE2FRAME' or e.dxf.layer!='PDF_PAGE' for e in entities):
+              raise SystemExit('V209 PDF fixture must contain only OLE2FRAME page tiles on PDF_PAGE')
+          if 'PDF_PAGE' not in doc.layers: raise SystemExit('PDF_PAGE layer missing')
+          print(f'PASS DXF parser: {len(entities)} OLE2FRAME tiles on PDF_PAGE')
+          PY
+
+      - name: Run legacy CAD, point parser, file bytes and PDF regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$V209_SOURCE_DIR/SurveyQuant_v1.0.177_POINT_PARSER_TEST.js" "$V209_SOURCE_DIR/index.html"
+          node "$V209_SOURCE_DIR/SurveyQuant_v1.0.177_ANDROID_FILE_BYTES_TEST.js" "$V209_SOURCE_DIR/index.html"
+          node "$V209_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE_TEST.js"
+          node "$V209_SOURCE_DIR/SurveyQuant_v1.0.177_PDF_VECTOR_DXF_TEST.js" \
+            "$V209_SOURCE_DIR/pdfjs-v3.11.174.min.js" \
+            "$V209_SOURCE_DIR/pdfjs-worker-v3.11.174.min.js" \
+            "$V209_SOURCE_DIR/V177_VECTOR_TEST.pdf" \
+            "$V209_RELEASE_DIR/V177_LEGACY_VECTOR_TEST.dxf"
+
+      - name: Verify all inline JavaScript blocks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V209_SOURCE_DIR/index.html" "$RUNNER_TEMP/v209-inline" <<'PY'
+          from pathlib import Path
+          import re, subprocess, sys
+          html=Path(sys.argv[1]).read_text(encoding='utf-8')
+          out=Path(sys.argv[2]); out.mkdir(parents=True,exist_ok=True)
+          count=0
+          for i,m in enumerate(re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>',html,re.I)):
+              attrs,body=m.group(1),m.group(2)
+              if not body.strip() or re.search(r'type\s*=\s*["\'](?:application/json|application/octet-stream|importmap)["\']',attrs,re.I):
+                  continue
+              f=out/f'inline-{i:04}.js'; f.write_text(body,encoding='utf-8')
+              r=subprocess.run(['node','--check',str(f)],capture_output=True,text=True)
+              if r.returncode: raise SystemExit(f'Inline JavaScript #{i} failed: {r.stderr}')
+              count+=1
+          if count<6: raise SystemExit(f'Expected at least 6 inline JavaScript blocks; found {count}')
+          print(f'PASS inline JavaScript syntax: {count} blocks')
+          PY
+
+      - name: Build unsigned V209 APK from the tested source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$V209_SOURCE_DIR/SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py" \
+            --apk-input "$V209_BASE_APK" \
+            --apk-output "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_UNSIGNED.apk" \
+            --html-to-inject "$V209_SOURCE_DIR/index.html"
+          unzip -tq "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_UNSIGNED.apk"
+          python3 - "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_UNSIGNED.apk" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              html=z.read('assets/index.html').decode('utf-8')
+          required=['sq209-automatic-data-core','Select by Layer','Select Area','Automatic','Manual','PDF_PAGE','OLE2FRAME','Point file saved:','DXF drawing saved.']
+          missing=[v for v in required if v not in html]
+          if missing: raise SystemExit('Packaged APK is missing V209 markers: '+', '.join(missing))
+          if "addProjectButton('sq176-home-orientation-project'" in html or "add('sq177-home-orientation'" in html:
+              raise SystemExit('Orientation project entry is still created in the packaged APK')
+          print('PASS packaged APK contains V209 PDF and data-extraction changes')
+          PY
+          node "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_INTEGRATION_TEST.js" "$V209_SOURCE_DIR/index.html"
+
+      - name: Sign, align and verify V209 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SURVEYQUANT_KEYSTORE_BASE64" && test -n "$SURVEYQUANT_KEYSTORE_PASSWORD" && test -n "$SURVEYQUANT_KEY_ALIAS" && test -n "$SURVEYQUANT_KEY_PASSWORD"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -print | sort -V | tail -n 1)"; fi
+          test -x "$SDKMANAGER"
+          set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null; set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "build-tools;35.0.0" >/dev/null
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$V209_RELEASE_DIR/SurveyQuant_v1.0.209_ALIGNED.apk"
+          FINAL="$V209_RELEASE_DIR/SurveyQuant_v1.0.209_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          "$SDK_ROOT/build-tools/35.0.0/zipalign" -f -p 4 "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" sign --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD --out "$FINAL" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$FINAL"
+          "$SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$FINAL" | grep -E "package: name=.*versionCode='209'.*versionName='1.0.209'"
+          unzip -tq "$FINAL"
+          rm -f "$ALIGNED" "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_UNSIGNED.apk"
+
+      - name: Package full V209 source and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$V209_SOURCE_DIR/__pycache__"
+          (cd "$V209_SOURCE_DIR" && zip -qr "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_FREE_SOURCE_PATCH.zip" .)
+          unzip -tq "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_FREE_SOURCE_PATCH.zip"
+          sha256sum "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_FREE_ANDROID.apk" "$V209_RELEASE_DIR/SurveyQuant_v1.0.209_FREE_SOURCE_PATCH.zip" > "$V209_RELEASE_DIR/SHA256SUMS.txt"
+          cat "$V209_RELEASE_DIR/SHA256SUMS.txt"
+
+      - name: Upload signed APK, complete source, test fixtures and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.209-PDF-PRESERVE-AUTO-DATA
+          path: |
+            ${{ runner.temp }}/v209-release/SurveyQuant_v1.0.209_FREE_ANDROID.apk
+            ${{ runner.temp }}/v209-release/SurveyQuant_v1.0.209_FREE_SOURCE_PATCH.zip
+            ${{ runner.temp }}/v209-release/README_V209_EN.md
+            ${{ runner.temp }}/v209-release/V209_OLE_FIXTURE.dxf
+            ${{ runner.temp }}/v209-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
