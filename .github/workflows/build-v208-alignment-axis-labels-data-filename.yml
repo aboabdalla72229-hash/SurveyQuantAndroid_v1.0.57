@@ -1,4 +1,4 @@
-طname: Build SurveyQuant v1.0.208 Alignment, Axis Labels and Data Filename Fix
+name: Build SurveyQuant v1.0.208 Alignment, Axis Labels and Data Filename Fix
 
 on:
   workflow_dispatch:
