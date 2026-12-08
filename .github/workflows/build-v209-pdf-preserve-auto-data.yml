@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/build-v209-pdf-preserve-auto-data.yml"
+      - "SurveyQuant_v1.0.209_PATCH_KIT.zip"
 
 permissions:
   actions: read
