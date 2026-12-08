@@ -97,15 +97,44 @@ jobs:
           node "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js"
           node "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_INTEGRATION_TEST.js" "$V209_SOURCE_DIR/index.html"
           node "$V209_SOURCE_DIR/SurveyQuant_v1.0.209_PDF_PRESERVE_TEST.js" "$V209_RELEASE_DIR/V209_OLE_FIXTURE.dxf"
-          python3 -m pip install --disable-pip-version-check ezdxf==1.4.4
+          python3 -m pip install --disable-pip-version-check ezdxf==1.4.4 Pillow==11.3.0
           python3 - "$V209_RELEASE_DIR/V209_OLE_FIXTURE.dxf" <<'PY'
-          import ezdxf,sys
+          import ezdxf,sys,struct
+          from io import BytesIO
+          from PIL import Image
           doc=ezdxf.readfile(sys.argv[1])
+          audit=doc.audit()
+          if audit.errors:
+              raise SystemExit(f'DXF audit failed: {audit.errors}')
           entities=list(doc.modelspace())
-          if len(entities)<1 or any(e.dxftype()!='OLE2FRAME' or e.dxf.layer!='PDF_PAGE' for e in entities):
+          if not entities or any(e.dxftype()!='OLE2FRAME' or e.dxf.layer!='PDF_PAGE' for e in entities):
               raise SystemExit('V209 PDF fixture must contain only OLE2FRAME page tiles on PDF_PAGE')
-          if 'PDF_PAGE' not in doc.layers: raise SystemExit('PDF_PAGE layer missing')
-          print(f'PASS DXF parser: {len(entities)} OLE2FRAME tiles on PDF_PAGE')
+          if 'PDF_PAGE' not in doc.layers:
+              raise SystemExit('PDF_PAGE layer missing')
+          decoded=[]
+          for index,e in enumerate(entities):
+              blob=bytes(e.binary_data())
+              if len(blob)<40: raise SystemExit(f'OLE tile {index} is truncated')
+              version,format_id,class_len=struct.unpack_from('<III',blob,0)
+              if version!=0x501 or format_id!=5: raise SystemExit(f'OLE tile {index} has invalid presentation header')
+              if class_len<=0 or blob[12:12+class_len]!=b'DIB\0': raise SystemExit(f'OLE tile {index} is not a DIB presentation')
+              ext=12+class_len
+              if len(blob)<ext+12: raise SystemExit(f'OLE tile {index} has truncated DIB extents')
+              _,_,dib_size=struct.unpack_from('<III',blob,ext)
+              dib=blob[ext+12:ext+12+dib_size]
+              if len(dib)!=dib_size or len(dib)<40: raise SystemExit(f'OLE tile {index} DIB length mismatch')
+              header=struct.unpack_from('<IiiHHIIiiII',dib,0)
+              hsize,width,height,planes,bits,compression,image_size=header[:7]
+              if hsize!=40 or width<=0 or height<=0 or planes!=1 or bits!=24 or compression!=0:
+                  raise SystemExit(f'OLE tile {index} is not a valid 24-bit BI_RGB DIB')
+              if image_size!=len(dib)-40: raise SystemExit(f'OLE tile {index} pixel byte count mismatch')
+              bmp=b'BM'+struct.pack('<IHHI',54+len(dib),0,0,54)+dib
+              image=Image.open(BytesIO(bmp)); image.load()
+              if image.size!=(width,height): raise SystemExit(f'OLE tile {index} dimensions mismatch')
+              decoded.append(image.convert('RGB'))
+          if decoded[0].size!=(2,1) or list(decoded[0].getdata())!=[(255,0,0),(0,255,0)]:
+              raise SystemExit('OLE DIB fixture pixels did not survive DXF serialization')
+          print(f'PASS DXF audit + OLE/DIB decode: {len(entities)} OLE2FRAME tiles on PDF_PAGE; exact fixture pixels preserved')
           PY
 
       - name: Run legacy CAD, point parser, file bytes and PDF regressions
