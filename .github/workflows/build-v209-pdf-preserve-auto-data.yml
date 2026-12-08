@@ -39,7 +39,16 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Download exact successful V206 base artifact by artifact ID
+      - name: Download exact successful V206 base artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.206-ALIGNMENT-BACKGROUND-SESSION
+          repository: ${{ github.repository }}
+          run-id: 47827053307
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v206-base
+
+      - name: Prepare V209 source and patch kit
         shell: bash
         run: |
           set -euo pipefail
@@ -47,18 +56,10 @@ jobs:
           SRC="$RUNNER_TEMP/v209-source"
           KIT="$RUNNER_TEMP/v209-kit"
           OUT="$RUNNER_TEMP/v209-release"
-          mkdir -p "$BASE" "$SRC" "$KIT" "$OUT"
+          mkdir -p "$SRC" "$KIT" "$OUT"
           test -s "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip"
           unzip -tq "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip"
           unzip -q "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip" -d "$KIT"
-          curl --fail --location --silent --show-error \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16061663588/zip" \
-            --output "$BASE/v206-artifact.zip"
-          unzip -tq "$BASE/v206-artifact.zip"
-          unzip -q "$BASE/v206-artifact.zip" -d "$BASE"
           APK="$BASE/SurveyQuant_v1.0.206_FREE_ANDROID.apk"
           SOURCE_ZIP="$BASE/SurveyQuant_v1.0.206_FREE_SOURCE_PATCH.zip"
           test -s "$APK" && test -s "$SOURCE_ZIP"
@@ -69,6 +70,7 @@ jobs:
             cp "$KIT/$f" "$SRC/"
           done
           cp "$KIT/README_V209_EN.md" "$OUT/README_V209_EN.md"
+          cp "$KIT/V209_OLE_FIXTURE.dxf" "$OUT/V209_OLE_FIXTURE.dxf"
           cp "$APK" "$OUT/SurveyQuant_v1.0.206_BASE.apk"
           echo "V209_BASE_APK=$APK" >> "$GITHUB_ENV"
           echo "V209_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
