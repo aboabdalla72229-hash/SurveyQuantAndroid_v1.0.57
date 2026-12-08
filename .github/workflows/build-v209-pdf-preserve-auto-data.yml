@@ -6,7 +6,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/build-v209-pdf-preserve-auto-data.yml"
-      - "SurveyQuant_v1.0.209_PATCH_KIT.zip"
+      - "SurveyQuant_v1.0.209_PATCH_KIT*.zip"
 
 permissions:
   actions: read
@@ -57,16 +57,57 @@ jobs:
           KIT="$RUNNER_TEMP/v209-kit"
           OUT="$RUNNER_TEMP/v209-release"
           mkdir -p "$SRC" "$KIT" "$OUT"
-          test -s "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip"
-          unzip -tq "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip"
-          unzip -q "$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip" -d "$KIT"
+
+          # GitHub may append -2, -3, ... when the same ZIP is uploaded again.
+          PATCH_KIT="$GITHUB_WORKSPACE/SurveyQuant_v1.0.209_PATCH_KIT.zip"
+          if [[ ! -s "$PATCH_KIT" ]]; then
+            mapfile -t PATCH_KIT_CANDIDATES < <(
+              find "$GITHUB_WORKSPACE" -maxdepth 1 -type f \
+                -name 'SurveyQuant_v1.0.209_PATCH_KIT-*.zip' | sort -V
+            )
+            if ((${#PATCH_KIT_CANDIDATES[@]} == 0)); then
+              echo "::error::V209 patch kit not found. Expected SurveyQuant_v1.0.209_PATCH_KIT.zip or SurveyQuant_v1.0.209_PATCH_KIT-N.zip"
+              ls -la "$GITHUB_WORKSPACE"
+              exit 1
+            fi
+            PATCH_KIT="${PATCH_KIT_CANDIDATES[$((${#PATCH_KIT_CANDIDATES[@]} - 1))]}"
+          fi
+          echo "::notice::Using V209 patch kit: $(basename "$PATCH_KIT")"
+          unzip -tq "$PATCH_KIT"
+          unzip -q "$PATCH_KIT" -d "$KIT"
+
           APK="$BASE/SurveyQuant_v1.0.206_FREE_ANDROID.apk"
           SOURCE_ZIP="$BASE/SurveyQuant_v1.0.206_FREE_SOURCE_PATCH.zip"
-          test -s "$APK" && test -s "$SOURCE_ZIP"
+          for required in "$APK" "$SOURCE_ZIP"; do
+            if [[ ! -s "$required" ]]; then
+              echo "::error::Required V206 base file is missing: $required"
+              ls -lah "$BASE"
+              exit 1
+            fi
+          done
           unzip -tq "$SOURCE_ZIP"
           unzip -q "$SOURCE_ZIP" -d "$SRC"
-          for f in SurveyQuant_v1.0.209_AUTOMATIC_DATA_CORE.js SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js SurveyQuant_v1.0.209_PDF_PRESERVE_TEST.js SurveyQuant_v1.0.209_INTEGRATION_TEST.js SurveyQuant_v1.0.209_APPLY_PATCH.py SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py; do
-            test -s "$KIT/$f"
+
+          REQUIRED_KIT_FILES=(
+            SurveyQuant_v1.0.209_AUTOMATIC_DATA_CORE.js
+            SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js
+            SurveyQuant_v1.0.209_PDF_PRESERVE_TEST.js
+            SurveyQuant_v1.0.209_INTEGRATION_TEST.js
+            SurveyQuant_v1.0.209_APPLY_PATCH.py
+            SurveyQuant_v1.0.177_PACKAGE_FREE_APK.py
+            README_V209_EN.md
+            V209_OLE_FIXTURE.dxf
+          )
+          MISSING_KIT_FILES=()
+          for f in "${REQUIRED_KIT_FILES[@]}"; do
+            [[ -s "$KIT/$f" ]] || MISSING_KIT_FILES+=("$f")
+          done
+          if ((${#MISSING_KIT_FILES[@]})); then
+            printf '::error::Patch kit is missing required files: %s\n' "${MISSING_KIT_FILES[*]}"
+            find "$KIT" -maxdepth 2 -type f -printf '%P\n' | sort
+            exit 1
+          fi
+          for f in "${REQUIRED_KIT_FILES[@]:0:6}"; do
             cp "$KIT/$f" "$SRC/"
           done
           cp "$KIT/README_V209_EN.md" "$OUT/README_V209_EN.md"
