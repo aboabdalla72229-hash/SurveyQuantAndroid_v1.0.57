@@ -1,19 +1,19 @@
-name: Build SurveyQuant v1.0.214 V177 PDF Vector, Stack Safety and Pinch Zoom
+name: Build SurveyQuant v1.0.214 V177 PDF Vector, Stack Safety and Pinch Zoom R1
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - ".github/workflows/build-v214-v177-pdf-extraction-pinch.yml"
-      - "SurveyQuant_v1.0.214_PATCH_KIT.zip"
+      - ".github/workflows/build-v214-v177-pdf-extraction-pinch-r1.yml"
+      - "SurveyQuant_v1.0.214_PATCH_KIT_REPLACEMENT.zip"
 
 permissions:
   actions: read
   contents: read
 
 concurrency:
-  group: surveyquant-v214-v177-pdf-extraction-pinch
+  group: surveyquant-v214-v177-pdf-extraction-pinch-r1
   cancel-in-progress: false
 
 jobs:
@@ -60,11 +60,12 @@ jobs:
 
           BASE_APK="$BASE/SurveyQuant_v1.0.213_FREE_ANDROID.apk"
           SOURCE_ZIP="$BASE/SurveyQuant_v1.0.213_FREE_SOURCE_PATCH.zip"
-          PATCH_KIT="$GITHUB_WORKSPACE/SurveyQuant_v1.0.214_PATCH_KIT.zip"
+          PATCH_KIT="$GITHUB_WORKSPACE/SurveyQuant_v1.0.214_PATCH_KIT_REPLACEMENT.zip"
           for required in "$BASE_APK" "$SOURCE_ZIP" "$PATCH_KIT"; do
             if [[ ! -s "$required" ]]; then
               echo "::error::Required V213/V214 input missing: $required"
               find "$BASE" -maxdepth 2 -type f -printf '%P (%s bytes)\n' || true
+              ls -lah "$GITHUB_WORKSPACE" | sed -n '1,120p'
               exit 1
             fi
           done
@@ -112,6 +113,59 @@ jobs:
           node --check "$V214_SOURCE_DIR/SurveyQuant_v1.0.214_REAL_PDF_VECTOR_TEST.js"
           node --check "$V214_SOURCE_DIR/SurveyQuant_v1.0.214_UNSUPPORTED_PDF_TEST.js"
           node --check "$V214_SOURCE_DIR/SurveyQuant_v1.0.214_LARGE_PDF_TEST.js"
+
+      - name: Repair isolated PDF operator-list test harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V214_SOURCE_DIR" <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          shim = """`
+          async function getPdfOperatorListOnce(...args) {
+            const page = args.find(value => value && typeof value.getOperatorList === 'function');
+            if (!page) throw new Error('PDF operator-list test adapter could not find a PDF.js page');
+            return await page.getOperatorList();
+          }
+          `"""
+
+          cases = [
+              (
+                  "SurveyQuant_v1.0.212_PDF_TEST.js",
+                  "const html=fs.readFileSync(htmlPath,'utf8');",
+                  "const source=between('  function pdfPathsToDxfV212(','  /* Raw-record DXF board merge.')+'\\n';",
+                  "const source = " + shim + " + between('  function pdfPathsToDxfV212(','  /* Raw-record DXF board merge.') + '\\n';",
+                  "assert.ok(html.includes('getPdfOperatorListOnce'), 'production PDF operator-list helper marker missing');"
+              ),
+              (
+                  "SurveyQuant_v1.0.212_REAL_PDF_VECTOR_TEST.js",
+                  "const html = fs.readFileSync(htmlPath, 'utf8');",
+                  "const source = extract('  function pdfPathsToDxfV212(', '  /* Raw-record DXF board merge.') + '\\n';",
+                  "const source = " + shim + " + extract('  function pdfPathsToDxfV212(', '  /* Raw-record DXF board merge.') + '\\n';",
+                  "if (!html.includes('getPdfOperatorListOnce')) throw new Error('Production PDF operator-list helper marker missing.');"
+              ),
+          ]
+
+          for filename, html_marker, source_marker, source_replacement, guard in cases:
+              path = root / filename
+              if not path.is_file():
+                  raise SystemExit(f"Required PDF test file missing: {filename}")
+              content = path.read_text(encoding="utf-8")
+              if "getPdfOperatorListOnce(...args)" not in content:
+                  if source_marker not in content:
+                      raise SystemExit(f"Could not find exact source extraction line in {filename}")
+                  content = content.replace(source_marker, source_replacement, 1)
+              if guard not in content:
+                  if html_marker not in content:
+                      raise SystemExit(f"Could not find HTML load line in {filename}")
+                  content = content.replace(html_marker, html_marker + "\n" + guard, 1)
+              path.write_text(content, encoding="utf-8")
+              print(f"PASS isolated PDF test harness patched: {filename}")
+          PY
+          node --check "$V214_SOURCE_DIR/SurveyQuant_v1.0.212_PDF_TEST.js"
+          node --check "$V214_SOURCE_DIR/SurveyQuant_v1.0.212_REAL_PDF_VECTOR_TEST.js"
 
       - name: Run V177 sample PDF extraction and V214 fail-safe tests
         shell: bash
@@ -232,7 +286,7 @@ jobs:
       - name: Upload signed V214 APK, source and checksums
         uses: actions/upload-artifact@v4
         with:
-          name: SurveyQuant-v1.0.214-V177-PDF-VECTOR-PINCH-ZOOM
+          name: SurveyQuant-v1.0.214-V177-PDF-VECTOR-PINCH-ZOOM-R1
           path: |
             ${{ runner.temp }}/v214-release/SurveyQuant_v1.0.214_FREE_ANDROID.apk
             ${{ runner.temp }}/v214-release/SurveyQuant_v1.0.214_FREE_SOURCE_PATCH.zip
