@@ -1,0 +1,286 @@
+name: Build SurveyQuant v1.0.213 PDF Stack Fix and Guidance Cleanup
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-v213-pdf-stack-guidance-cleanup.yml"
+      - "SurveyQuant_v1.0.213_PATCH_KIT.zip"
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: surveyquant-v213-pdf-stack-guidance-cleanup
+  cancel-in-progress: false
+
+jobs:
+  build_v213:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout V213 workflow and patch kit
+        uses: actions/checkout@v4
+
+      - name: Set up Python and Node
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download the exact successful V212 base artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.212-PDF-DXF-DIRECT-CLEAR-SESSION
+          repository: ${{ github.repository }}
+          run-id: 48264777874
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v212-base
+
+      - name: Prepare verified V212 source and V213 patch kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$RUNNER_TEMP/v212-base"
+          SRC="$RUNNER_TEMP/v213-source"
+          KIT="$RUNNER_TEMP/v213-kit"
+          OUT="$RUNNER_TEMP/v213-release"
+          mkdir -p "$SRC" "$KIT" "$OUT"
+
+          BASE_APK="$BASE/SurveyQuant_v1.0.212_FREE_ANDROID.apk"
+          SOURCE_ZIP="$BASE/SurveyQuant_v1.0.212_FREE_SOURCE_PATCH.zip"
+          PATCH_KIT="$GITHUB_WORKSPACE/SurveyQuant_v1.0.213_PATCH_KIT.zip"
+
+          for required in "$BASE_APK" "$SOURCE_ZIP" "$PATCH_KIT"; do
+            if [[ ! -s "$required" ]]; then
+              echo "::error::Required V212/V213 input missing: $required"
+              find "$BASE" -maxdepth 2 -type f -printf '%P (%s bytes)\n' || true
+              exit 1
+            fi
+          done
+
+          unzip -tq "$SOURCE_ZIP"
+          unzip -q "$SOURCE_ZIP" -d "$SRC"
+          unzip -tq "$PATCH_KIT"
+          unzip -q "$PATCH_KIT" -d "$KIT"
+
+          REQUIRED=(
+            SurveyQuant_v1.0.213_APPLY_PATCH.py
+            SurveyQuant_v1.0.213_LARGE_PDF_TEST.js
+            SurveyQuant_v1.0.213_GUIDANCE_TEST.py
+            SurveyQuant_v1.0.213_INTEGRATION_TEST.js
+            SurveyQuant_v1.0.213_PACKAGE_FREE_APK.py
+            README_V213_AR.md
+          )
+          MISSING=()
+          for f in "${REQUIRED[@]}"; do
+            [[ -s "$KIT/$f" ]] || MISSING+=("$f")
+          done
+          if ((${#MISSING[@]})); then
+            printf '::error::V213 patch kit missing: %s\n' "${MISSING[*]}"
+            exit 1
+          fi
+          for f in "${REQUIRED[@]}"; do cp "$KIT/$f" "$SRC/"; done
+
+          cp "$BASE_APK" "$OUT/SurveyQuant_v1.0.212_BASE.apk"
+          cp "$KIT/README_V213_AR.md" "$OUT/README_V213_AR.md"
+          echo "V213_BASE_APK=$BASE_APK" >> "$GITHUB_ENV"
+          echo "V213_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
+          echo "V213_RELEASE_DIR=$OUT" >> "$GITHUB_ENV"
+
+      - name: Apply V213 stack-safe bounds and guidance cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile \
+            "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_APPLY_PATCH.py" \
+            "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_PACKAGE_FREE_APK.py" \
+            "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_GUIDANCE_TEST.py"
+          python3 "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_APPLY_PATCH.py" "$V213_SOURCE_DIR"
+          node --check "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_LARGE_PDF_TEST.js"
+          node --check "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_INTEGRATION_TEST.js"
+
+      - name: Run PDF conversion, large-file and guidance tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.212_PDF_TEST.js" "$V213_SOURCE_DIR/index.html"
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.212_REAL_PDF_VECTOR_TEST.js" "$V213_SOURCE_DIR/index.html"
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.212_CLEAR_SESSION_TEST.js" "$V213_SOURCE_DIR/index.html"
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_INTEGRATION_TEST.js" "$V213_SOURCE_DIR/index.html"
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_LARGE_PDF_TEST.js" "$V213_SOURCE_DIR/index.html"
+          python3 "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_GUIDANCE_TEST.py" "$V213_SOURCE_DIR/index.html"
+
+      - name: Run DXF structural audits including the 160000-vertex fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check ezdxf==1.4.4
+          python3 "$V213_SOURCE_DIR/SurveyQuant_v1.0.212_DXF_AUDIT_TEST.py" "$V213_SOURCE_DIR/v212-pdf-test"
+          python3 - "$V213_SOURCE_DIR/v213-pdf-test/V213_LARGE_BOUNDS.dxf" <<'PY'
+          from pathlib import Path
+          import sys
+          import ezdxf
+
+          path = Path(sys.argv[1])
+          doc = ezdxf.readfile(path)
+          entities = list(doc.modelspace())
+          if len(entities) != 40000:
+              raise SystemExit(f'Expected 40000 DXF entities, got {len(entities)}')
+          if any(entity.dxftype() != 'LWPOLYLINE' for entity in entities):
+              raise SystemExit('Large DXF contains unexpected entity types')
+          vertices = sum(len(list(entity.get_points('xy'))) for entity in entities)
+          if vertices != 160000:
+              raise SystemExit(f'Expected 160000 DXF vertices, got {vertices}')
+          auditor = doc.audit()
+          if auditor.errors or auditor.fixes:
+              raise SystemExit(f'DXF audit errors={len(auditor.errors)} fixes={len(auditor.fixes)}')
+          if doc.dxfversion != 'AC1021':
+              raise SystemExit(f'Expected AC1021, got {doc.dxfversion}')
+          print(f'PASS V213 large DXF audit: entities={len(entities)}, vertices={vertices}, AC1021, errors=0, fixes=0')
+          PY
+
+      - name: Run unrelated V210, V209 and V177 regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.210_BLOCK_INSERT_TEST.js"
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js"
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE_TEST.js"
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.177_POINT_PARSER_TEST.js" "$V213_SOURCE_DIR/index.html"
+          node "$V213_SOURCE_DIR/SurveyQuant_v1.0.177_ANDROID_FILE_BYTES_TEST.js" "$V213_SOURCE_DIR/index.html"
+
+      - name: Verify every inline JavaScript block
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V213_SOURCE_DIR/index.html" "$RUNNER_TEMP/v213-inline" <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          html = Path(sys.argv[1]).read_text(encoding='utf-8')
+          out = Path(sys.argv[2])
+          out.mkdir(parents=True, exist_ok=True)
+          count = 0
+          for i, match in enumerate(re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>', html, re.I)):
+              attrs, body = match.group(1), match.group(2)
+              if not body.strip() or re.search(r"type\s*=\s*['\"](?:application/json|application/octet-stream|importmap)['\"]", attrs, re.I):
+                  continue
+              script = out / f'inline-{i:04}.js'
+              script.write_text(body, encoding='utf-8')
+              result = subprocess.run(['node', '--check', str(script)], capture_output=True, text=True)
+              if result.returncode:
+                  raise SystemExit(f'Inline JavaScript #{i} failed: {result.stderr}')
+              count += 1
+          if count < 6:
+              raise SystemExit(f'Expected at least 6 inline JavaScript blocks, found {count}')
+          print(f'PASS V213 inline JavaScript syntax: {count} blocks')
+          PY
+
+      - name: Build unsigned V213 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$V213_SOURCE_DIR/SurveyQuant_v1.0.213_PACKAGE_FREE_APK.py" \
+            --apk-input "$V213_BASE_APK" \
+            --apk-output "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_UNSIGNED.apk" \
+            --html-to-inject "$V213_SOURCE_DIR/index.html"
+          unzip -tq "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_UNSIGNED.apk"
+          python3 - "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_UNSIGNED.apk" <<'PY'
+          import re
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              html = archive.read('assets/index.html').decode('utf-8')
+          required = ['SQ213_BOUNDS_SAFE_STREAMING', 'sq212-clear-session-only', 'application/dxf', 'تحويل PDF إلى DXF']
+          missing = [item for item in required if item not in html]
+          if missing:
+              raise SystemExit('Packaged APK missing V213 markers: ' + ', '.join(missing))
+          guidance_patterns = [
+              r'<div\s+class="info-list"(?![^>]*\bid=)[^>]*>[^<]*(?:اختر المشروع من الاختصارات|الخانة الأولى هي الملف|حمّل اللوحة الموجهة)',
+              r'<div\s+class="engineering-frame-note"',
+              r'<div\s+class="sq162-note"(?![^>]*\bid=)',
+              r'<div\s+class="muted"(?![^>]*\bid=)',
+              r'<small\s+class="muted"',
+          ]
+          if any(re.search(pattern, html) for pattern in guidance_patterns):
+              raise SystemExit('Packaged APK still contains project guidance panels')
+          if 'dropFilesProgress' not in html or 'جاري قراءة اللوحتين ومعالجة الإسقاط' not in html:
+              raise SystemExit('Packaged APK lost live projection progress feedback')
+          print('PASS V213 packaged APK: PDF writer fix, static guidance removal and live status preservation verified')
+          PY
+
+      - name: Sign, align and verify V213 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SURVEYQUANT_KEYSTORE_BASE64"
+          test -n "$SURVEYQUANT_KEYSTORE_PASSWORD"
+          test -n "$SURVEYQUANT_KEY_ALIAS"
+          test -n "$SURVEYQUANT_KEY_PASSWORD"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -print | sort -V | tail -n 1)"
+          fi
+          test -x "$SDKMANAGER"
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "build-tools;35.0.0" >/dev/null
+
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$V213_RELEASE_DIR/SurveyQuant_v1.0.213_ALIGNED.apk"
+          FINAL="$V213_RELEASE_DIR/SurveyQuant_v1.0.213_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          "$SDK_ROOT/build-tools/35.0.0/zipalign" -f -p 4 "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" sign \
+            --ks "$STORE" \
+            --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --out "$FINAL" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$FINAL"
+          "$SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$FINAL" | grep -E "package: name=.*versionCode='213'.*versionName='1.0.213'"
+          unzip -tq "$FINAL"
+          rm -f "$ALIGNED" "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_UNSIGNED.apk"
+
+      - name: Package V213 source patch and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$V213_SOURCE_DIR/__pycache__"
+          (cd "$V213_SOURCE_DIR" && zip -qr "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_FREE_SOURCE_PATCH.zip" .)
+          unzip -tq "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_FREE_SOURCE_PATCH.zip"
+          sha256sum \
+            "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_FREE_ANDROID.apk" \
+            "$V213_RELEASE_DIR/SurveyQuant_v1.0.213_FREE_SOURCE_PATCH.zip" \
+            > "$V213_RELEASE_DIR/SHA256SUMS.txt"
+          cat "$V213_RELEASE_DIR/SHA256SUMS.txt"
+
+      - name: Upload V213 APK, source and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.213-PDF-STACK-FIX-GUIDANCE-REMOVED
+          path: |
+            ${{ runner.temp }}/v213-release/SurveyQuant_v1.0.213_FREE_ANDROID.apk
+            ${{ runner.temp }}/v213-release/SurveyQuant_v1.0.213_FREE_SOURCE_PATCH.zip
+            ${{ runner.temp }}/v213-release/README_V213_AR.md
+            ${{ runner.temp }}/v213-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
