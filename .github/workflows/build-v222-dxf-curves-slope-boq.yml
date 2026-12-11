@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/build-v222-dxf-curves-slope-boq.yml"
       - "SurveyQuant_v1.0.222_PROJECT_FIX_KIT.zip"
+      - "V222_GITHUB_UPLOAD_PACKAGE.zip"
 
 permissions:
   actions: read
@@ -63,9 +64,27 @@ jobs:
           test -s "$BASE/SurveyQuant_v1.0.221_FREE_SOURCE_PATCH.zip"
           unzip -tq "$BASE/SurveyQuant_v1.0.221_FREE_SOURCE_PATCH.zip"
           unzip -q "$BASE/SurveyQuant_v1.0.221_FREE_SOURCE_PATCH.zip" -d "$SRC"
-          test -s "$GITHUB_WORKSPACE/SurveyQuant_v1.0.222_PROJECT_FIX_KIT.zip"
-          unzip -tq "$GITHUB_WORKSPACE/SurveyQuant_v1.0.222_PROJECT_FIX_KIT.zip"
-          unzip -q "$GITHUB_WORKSPACE/SurveyQuant_v1.0.222_PROJECT_FIX_KIT.zip" -d "$KIT"
+          KIT_ARCHIVE="$GITHUB_WORKSPACE/SurveyQuant_v1.0.222_PROJECT_FIX_KIT.zip"
+          if [ ! -s "$KIT_ARCHIVE" ]; then
+            UPLOAD_PACKAGE="$GITHUB_WORKSPACE/V222_GITHUB_UPLOAD_PACKAGE.zip"
+            test -s "$UPLOAD_PACKAGE" || {
+              echo "::error::V222 patch kit not found. Expected PROJECT_FIX_KIT.zip or V222_GITHUB_UPLOAD_PACKAGE.zip"
+              find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -iname '*V222*.zip' -print
+              exit 1
+            }
+            UPLOAD_DIR="$RUNNER_TEMP/v222-upload-package"
+            mkdir -p "$UPLOAD_DIR"
+            unzip -tq "$UPLOAD_PACKAGE"
+            unzip -q "$UPLOAD_PACKAGE" -d "$UPLOAD_DIR"
+            KIT_ARCHIVE="$(find "$UPLOAD_DIR" -type f -name 'SurveyQuant_v1.0.222_PROJECT_FIX_KIT.zip' -print -quit)"
+            test -n "$KIT_ARCHIVE" && test -s "$KIT_ARCHIVE" || {
+              echo "::error::PROJECT_FIX_KIT.zip was not found inside V222_GITHUB_UPLOAD_PACKAGE.zip"
+              find "$UPLOAD_DIR" -maxdepth 6 -type f -print
+              exit 1
+            }
+          fi
+          unzip -tq "$KIT_ARCHIVE"
+          unzip -q "$KIT_ARCHIVE" -d "$KIT"
           patch --silent --fuzz=0 -p0 -d "$SRC" < "$KIT/SurveyQuant_v1.0.222_INDEX.patch"
           cp "$KIT/SurveyQuant_v1.0.222_PROJECTS_TEST.js" "$SRC/"
           cp "$KIT/SurveyQuant_v1.0.222_PACKAGE_FREE_APK.py" "$SRC/"
