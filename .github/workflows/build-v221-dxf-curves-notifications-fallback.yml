@@ -1,11 +1,12 @@
-name: Build SurveyQuant v1.0.221 - DXF, Curves and Notifications
+name: Build SurveyQuant v1.0.221 - DXF, Curves and Notifications (Upload Package Fallback)
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - ".github/workflows/build-v221-dxf-curves-notifications.yml"
+      - ".github/workflows/build-v221-dxf-curves-notifications-fallback.yml"
+      - "SurveyQuant_v1.0.221_GITHUB_UPLOAD_PACKAGE.zip"
       - "SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip.b64"
 
 permissions:
@@ -63,7 +64,19 @@ jobs:
           test -s "$BASE/SurveyQuant_v1.0.220_FREE_SOURCE_PATCH.zip"
           unzip -tq "$BASE/SurveyQuant_v1.0.220_FREE_SOURCE_PATCH.zip"
           unzip -q "$BASE/SurveyQuant_v1.0.220_FREE_SOURCE_PATCH.zip" -d "$SRC"
-          base64 --decode "$GITHUB_WORKSPACE/SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip.b64" > "$RUNNER_TEMP/SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip"
+          KIT_B64="$GITHUB_WORKSPACE/SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip.b64"
+          if [ ! -s "$KIT_B64" ]; then
+            UPLOAD_PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_v1.0.221_GITHUB_UPLOAD_PACKAGE.zip"
+            test -s "$UPLOAD_PACKAGE" || { echo "::error::V221 kit missing: upload the .zip.b64 file or the GITHUB_UPLOAD_PACKAGE.zip"; exit 1; }
+            UPLOAD_DIR="$RUNNER_TEMP/v221-upload-package"
+            mkdir -p "$UPLOAD_DIR"
+            unzip -tq "$UPLOAD_PACKAGE"
+            unzip -q "$UPLOAD_PACKAGE" -d "$UPLOAD_DIR"
+            KIT_B64="$(find "$UPLOAD_DIR" -type f -name 'SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip.b64' -print -quit)"
+            test -n "$KIT_B64" && test -s "$KIT_B64" || { echo "::error::V221 base64 patch kit not found inside upload package"; find "$UPLOAD_DIR" -maxdepth 5 -type f -print; exit 1; }
+          fi
+          base64 --decode "$KIT_B64" > "$RUNNER_TEMP/SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip"
+          test -s "$RUNNER_TEMP/SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip"
           unzip -tq "$RUNNER_TEMP/SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip"
           unzip -q "$RUNNER_TEMP/SurveyQuant_v1.0.221_PROJECT_FIX_KIT.zip" -d "$KIT"
           for f in \
