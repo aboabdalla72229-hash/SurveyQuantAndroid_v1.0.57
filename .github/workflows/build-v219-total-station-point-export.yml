@@ -1,4 +1,4 @@
-name: Build SurveyQuant v1.0.219 - Total Station Point Export
+name: Build SurveyQuant v1.0.219 - Data Export Only (V218 PDF Restored)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: surveyquant-v219-total-station-point-export
+  group: surveyquant-v219-data-export-only
   cancel-in-progress: false
 
 jobs:
@@ -27,7 +27,7 @@ jobs:
       SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
 
     steps:
-      - name: Checkout V219 workflow and patch scripts
+      - name: Checkout V219 workflow and patch kit
         uses: actions/checkout@v4
 
       - name: Set up Python and Node
@@ -38,8 +38,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install CAD audit dependencies
-        shell: bash
+      - name: Install DXF audit dependencies
         run: python3 -m pip install --disable-pip-version-check ezdxf reportlab Pillow
 
       - name: Download exact successful V218 base artifact
@@ -51,7 +50,7 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/v218-base
 
-      - name: Prepare V218 base source and V219 patch
+      - name: Prepare exact V218 source and V219 data-only patch
         shell: bash
         run: |
           set -euo pipefail
@@ -74,11 +73,10 @@ jobs:
           for f in \
             SurveyQuant_v1.0.219_APPLY_PATCH.py \
             SurveyQuant_v1.0.219_PACKAGE_FREE_APK.py \
-            SurveyQuant_v1.0.219_POINT_FORMATS.js \
             SurveyQuant_v1.0.219_POINT_FORMATS_TEST.js \
             README_V219_AR.md \
             V219_TEST_REPORT_AR.txt; do
-            test -s "$KIT/$f" || { echo "::error::V219 source file missing: $f"; exit 1; }
+            test -s "$KIT/$f" || { echo "::error::V219 file missing: $f"; exit 1; }
             cp "$KIT/$f" "$SRC/"
           done
           cp "$BASE_APK" "$OUT/SurveyQuant_v1.0.218_BASE.apk"
@@ -88,19 +86,18 @@ jobs:
           echo "V219_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
           echo "V219_RELEASE_DIR=$OUT" >> "$GITHUB_ENV"
 
-      - name: Apply V219 point-format patch
+      - name: Apply and test V219 data-extraction-only patch
         shell: bash
         run: |
           set -euo pipefail
           python3 -m py_compile \
             "$V219_SOURCE_DIR/SurveyQuant_v1.0.219_APPLY_PATCH.py" \
             "$V219_SOURCE_DIR/SurveyQuant_v1.0.219_PACKAGE_FREE_APK.py"
-          node --check "$V219_SOURCE_DIR/SurveyQuant_v1.0.219_POINT_FORMATS.js"
           node --check "$V219_SOURCE_DIR/SurveyQuant_v1.0.219_POINT_FORMATS_TEST.js"
           python3 "$V219_SOURCE_DIR/SurveyQuant_v1.0.219_APPLY_PATCH.py" "$V219_SOURCE_DIR"
-          node "$V219_SOURCE_DIR/SurveyQuant_v1.0.219_POINT_FORMATS_TEST.js"
+          node "$V219_SOURCE_DIR/SurveyQuant_v1.0.219_POINT_FORMATS_TEST.js" "$V219_SOURCE_DIR/index.html"
 
-      - name: Run V218 PDF, CAD and session regressions unchanged
+      - name: Run V218 PDF, CAD, session and project regressions unchanged
         shell: bash
         run: |
           set -euo pipefail
@@ -122,14 +119,13 @@ jobs:
           node "$V219_SOURCE_DIR/SurveyQuant_v1.0.177_POINT_PARSER_TEST.js" "$V219_SOURCE_DIR/index.html"
           node "$V219_SOURCE_DIR/SurveyQuant_v1.0.177_ANDROID_FILE_BYTES_TEST.js" "$V219_SOURCE_DIR/index.html"
 
-      - name: Audit existing PDF DXF outputs
+      - name: Audit V212, V214 and V216 PDF-to-DXF outputs
         shell: bash
         run: |
           set -euo pipefail
           python3 "$V219_SOURCE_DIR/SurveyQuant_v1.0.212_DXF_AUDIT_TEST.py" "$V219_SOURCE_DIR/v212-pdf-test"
           python3 "$V219_SOURCE_DIR/SurveyQuant_v1.0.214_DXF_AUDIT_TEST.py" "$V219_SOURCE_DIR"
           python3 "$V219_SOURCE_DIR/SurveyQuant_v1.0.216_DXF_AUDIT_TEST.py" "$V219_SOURCE_DIR"
-          python3 "$V219_SOURCE_DIR/SurveyQuant_v1.0.217_DXF_AUDIT_TEST.py" "$V219_SOURCE_DIR"
 
       - name: Syntax-check every inline JavaScript block
         shell: bash
@@ -152,7 +148,7 @@ jobs:
           print(f'PASS V219 inline JavaScript syntax: {count} blocks')
           PY
 
-      - name: Package V219 APK and verify embedded export formats
+      - name: Package V219 APK and verify the V218 PDF engine is unchanged
         shell: bash
         run: |
           set -euo pipefail
@@ -166,10 +162,11 @@ jobs:
           with zipfile.ZipFile(sys.argv[1]) as z:
               html=z.read('assets/index.html').decode('utf-8')
               manifest=z.read('AndroidManifest.xml')
-          required=['SQ218_UNLIMITED_PDF_GEOMETRY','SQ219_TOTAL_STATION_POINT_FORMATS','buildSdr33','buildTopconGts7Pnt','08KI','SDR33 V04-04.33','121111','data-sq219-point="order"','data-sq219-point="delimiter"']
+          required=['SQ218_UNLIMITED_PDF_GEOMETRY','SQ219_DATA_EXPORT_FIX','function sdrText','function pntText','08TP','MAX_DATA_RECORDS=10000000','data-export-point="sdr"','data-export-point="pnt"']
           missing=[x for x in required if x not in html]
           if missing: raise SystemExit('V219 APK markers missing: '+', '.join(missing))
-          print(f'PASS V219 APK archive: embedded HTML {len(html.encode("utf-8"))} bytes; Android manifest present ({len(manifest)} bytes).')
+          if 'data-export-point="bnt"' in html: raise SystemExit('Legacy BNT export button remains')
+          print(f'PASS V219 APK archive: {len(html.encode("utf-8"))} HTML bytes; Android manifest present ({len(manifest)} bytes).')
           PY
 
       - name: Sign, align and verify V219 APK
@@ -200,21 +197,21 @@ jobs:
           unzip -tq "$FINAL"
           rm -f "$ALIGNED" "$V219_RELEASE_DIR/SurveyQuant_v1.0.219_UNSIGNED.apk"
 
-      - name: Package V219 source patch and checksums
+      - name: Package complete V219 source patch and checksums
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf "$V219_SOURCE_DIR/__pycache__" "$V219_SOURCE_DIR/v212-pdf-test" "$V219_SOURCE_DIR/v214-pdf-test" "$V219_SOURCE_DIR/v216-pdf-test"
+          rm -rf "$V219_SOURCE_DIR/__pycache__" "$V219_SOURCE_DIR/v212-pdf-test" "$V219_SOURCE_DIR/v214-pdf-test" "$V219_SOURCE_DIR/v216-pdf-test" "$V219_SOURCE_DIR/v217-path-count-test"
           rm -f "$V219_SOURCE_DIR/V216_EMBEDDED_IMAGE.pdf" "$V219_SOURCE_DIR/V216_EMBEDDED_IMAGE.jpg"
           (cd "$V219_SOURCE_DIR" && zip -qr "$V219_RELEASE_DIR/SurveyQuant_v1.0.219_FREE_SOURCE_PATCH.zip" .)
           unzip -tq "$V219_RELEASE_DIR/SurveyQuant_v1.0.219_FREE_SOURCE_PATCH.zip"
           sha256sum "$V219_RELEASE_DIR/SurveyQuant_v1.0.219_FREE_ANDROID.apk" "$V219_RELEASE_DIR/SurveyQuant_v1.0.219_FREE_SOURCE_PATCH.zip" > "$V219_RELEASE_DIR/SHA256SUMS.txt"
           cat "$V219_RELEASE_DIR/SHA256SUMS.txt"
 
-      - name: Upload V219 APK, source patch, report and checksums
+      - name: Upload V219 APK, source, report and checksums
         uses: actions/upload-artifact@v4
         with:
-          name: SurveyQuant-v1.0.219-TOTAL-STATION-POINT-EXPORT
+          name: SurveyQuant-v1.0.219-DATA-EXPORT-ONLY
           path: |
             ${{ runner.temp }}/v219-release/SurveyQuant_v1.0.219_FREE_ANDROID.apk
             ${{ runner.temp }}/v219-release/SurveyQuant_v1.0.219_FREE_SOURCE_PATCH.zip
