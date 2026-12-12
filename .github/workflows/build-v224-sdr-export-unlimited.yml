@@ -1,3 +1,4 @@
+
 name: Build and publish SurveyQuant v1.0.224 - SDR33 Export and Unlimited Data Extraction
 
 on:
@@ -53,38 +54,130 @@ jobs:
       - name: Apply V224 changes to the exact V223 source
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           BASE="$RUNNER_TEMP/v223-base"
-          SRC="$RUNNER_TEMP/v224-source"
-          KIT="$RUNNER_TEMP/v224-kit"
+          SRC_EXTRACT="$RUNNER_TEMP/v224-source-extracted"
+          KIT_EXTRACT="$RUNNER_TEMP/v224-kit-extracted"
           OUT="$RUNNER_TEMP/v224-release"
-          mkdir -p "$SRC" "$KIT" "$OUT"
+          mkdir -p "$SRC_EXTRACT" "$KIT_EXTRACT" "$OUT"
 
-          test -s "$BASE/SurveyQuant_v1.0.223_FREE_ANDROID.apk"
-          test -s "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip"
+          echo "[V224] Checking downloaded V223 base files..."
+          for f in SurveyQuant_v1.0.223_FREE_ANDROID.apk SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip; do
+            if [[ ! -s "$BASE/$f" ]]; then
+              echo "[V224 ERROR] Required V223 base file is missing or empty: $BASE/$f"
+              echo "[V224 INFO] Files found in base directory:"
+              find "$BASE" -maxdepth 3 -type f -printf '%P (%s bytes)\n' | sort || true
+              exit 1
+            fi
+          done
+
+          echo "[V224] Verifying V223 source ZIP..."
           unzip -tq "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip"
-          unzip -q "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip" -d "$SRC"
+          unzip -q "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip" -d "$SRC_EXTRACT"
 
-          test -s "$GITHUB_WORKSPACE/V224_GITHUB_UPLOAD_PACKAGE.zip"
-          unzip -tq "$GITHUB_WORKSPACE/V224_GITHUB_UPLOAD_PACKAGE.zip"
-          unzip -q "$GITHUB_WORKSPACE/V224_GITHUB_UPLOAD_PACKAGE.zip" -d "$KIT"
+          mapfile -t INDEX_FILES < <(find "$SRC_EXTRACT" -type f -name index.html -print)
+          if [[ ${#INDEX_FILES[@]} -ne 1 ]]; then
+            echo "[V224 ERROR] Expected exactly one index.html in V223 source, found ${#INDEX_FILES[@]}"
+            echo "[V224 INFO] Extracted source files (first 100):"
+            find "$SRC_EXTRACT" -maxdepth 5 -type f -printf '%P\n' | sort | head -n 100 || true
+            exit 1
+          fi
+          SRC="$(dirname "${INDEX_FILES[0]}")"
+          echo "[V224] V223 source root: $SRC"
 
-          test -s "$KIT/SurveyQuant_v1.0.224_INDEX.patch"
-          patch --silent --fuzz=0 -p0 -d "$SRC" < "$KIT/SurveyQuant_v1.0.224_INDEX.patch"
+          PACKAGE="$GITHUB_WORKSPACE/V224_GITHUB_UPLOAD_PACKAGE.zip"
+          if [[ ! -s "$PACKAGE" ]]; then
+            echo "[V224 ERROR] Upload package is missing or empty: $PACKAGE"
+            echo "[V224 INFO] Workspace files:"
+            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -printf '%P (%s bytes)\n' | sort | head -n 100 || true
+            exit 1
+          fi
 
-          for f in \
-            SurveyQuant_v1.0.224_PROJECTS_TEST.js \
-            SurveyQuant_v1.0.224_EXPORT_TEST.js \
-            SurveyQuant_v1.0.224_PACKAGE_FREE_APK.py \
-            README_V224_AR.md \
-            V224_TEST_REPORT_AR.txt; do
-            test -s "$KIT/$f"
+          echo "[V224] Verifying V224 upload package ZIP..."
+          unzip -tq "$PACKAGE"
+          echo "[V224] ZIP entries (first 100):"
+          unzip -Z1 "$PACKAGE" | sed -n '1,100p'
+          unzip -q "$PACKAGE" -d "$KIT_EXTRACT"
+
+          mapfile -t PATCH_FILES < <(find "$KIT_EXTRACT" -type f -name SurveyQuant_v1.0.224_INDEX.patch -print)
+          if [[ ${#PATCH_FILES[@]} -ne 1 ]]; then
+            echo "[V224 ERROR] Expected exactly one SurveyQuant_v1.0.224_INDEX.patch, found ${#PATCH_FILES[@]}"
+            echo "[V224 INFO] Extracted package files (first 150):"
+            find "$KIT_EXTRACT" -maxdepth 6 -type f -printf '%P (%s bytes)\n' | sort | head -n 150 || true
+            exit 1
+          fi
+          PATCH_FILE="${PATCH_FILES[0]}"
+          KIT="$(dirname "$PATCH_FILE")"
+          echo "[V224] Patch file: $PATCH_FILE"
+          echo "[V224] Package root: $KIT"
+
+          REQUIRED_FILES=(
+            SurveyQuant_v1.0.224_PROJECTS_TEST.js
+            SurveyQuant_v1.0.224_EXPORT_TEST.js
+            SurveyQuant_v1.0.224_PACKAGE_FREE_APK.py
+            README_V224_AR.md
+            V224_TEST_REPORT_AR.txt
+          )
+          for f in "${REQUIRED_FILES[@]}"; do
+            if [[ ! -s "$KIT/$f" ]]; then
+              echo "[V224 ERROR] Required package file is missing or empty: $KIT/$f"
+              echo "[V224 INFO] Package files:"
+              find "$KIT" -maxdepth 2 -type f -printf '%P (%s bytes)\n' | sort || true
+              exit 1
+            fi
             cp "$KIT/$f" "$SRC/"
           done
+
+          if [[ ! -s "$SRC/index.html" ]]; then
+            echo "[V224 ERROR] index.html was not found at resolved V223 source root: $SRC"
+            exit 1
+          fi
+
+          echo "[V224] Patch headers:"
+          grep -n -m 12 -E '^(diff --git |--- |\+\+\+ )' "$PATCH_FILE" || true
+
+          # Identify a unique exact patch strip-level without modifying the source.
+          # --fuzz=0 prevents approximate/context-fuzzy changes to the CAD application.
+          MATCHED_STRIPS=()
+          for strip in 0 1 2 3; do
+            LOG="$RUNNER_TEMP/v224-patch-dry-run-p${strip}.log"
+            if patch --batch --dry-run --fuzz=0 --forward -p"$strip" -d "$SRC" < "$PATCH_FILE" >"$LOG" 2>&1; then
+              echo "[V224] Patch dry-run matched with -p$strip"
+              MATCHED_STRIPS+=("$strip")
+            else
+              echo "[V224] Patch dry-run did not match with -p$strip:"
+              tail -n 12 "$LOG" || true
+            fi
+          done
+
+          if [[ ${#MATCHED_STRIPS[@]} -ne 1 ]]; then
+            echo "[V224 ERROR] Patch path could not be resolved uniquely. Exact matches: ${#MATCHED_STRIPS[@]}"
+            echo "[V224 INFO] Tried strip levels: -p0, -p1, -p2, -p3"
+            echo "[V224 INFO] Patch header and target file information:"
+            grep -n -m 30 -E '^(diff --git |Index: |--- |\+\+\+ |@@)' "$PATCH_FILE" || true
+            echo "[V224 INFO] Source root files (first 100):"
+            find "$SRC" -maxdepth 3 -type f -printf '%P (%s bytes)\n' | sort | head -n 100 || true
+            echo "[V224 INFO] Full patch (first 160 lines):"
+            sed -n '1,160p' "$PATCH_FILE" || true
+            exit 1
+          fi
+
+          STRIP="${MATCHED_STRIPS[0]}"
+          echo "[V224] Applying exact patch with -p$STRIP and fuzz disabled..."
+          if ! patch --batch --fuzz=0 --forward -p"$STRIP" -d "$SRC" < "$PATCH_FILE"; then
+            echo "[V224 ERROR] Patch application failed despite a successful dry-run. Source and patch were not modified using fuzzy matching."
+            exit 1
+          fi
+
+          if ! grep -q 'SQ224_SDR33_EXPORT_UNLIMITED_DXF_DATA_EXTRACTION' "$SRC/index.html"; then
+            echo "[V224 ERROR] V224 marker is missing after patch application."
+            exit 1
+          fi
 
           echo "V224_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
           echo "V224_RELEASE_DIR=$OUT" >> "$GITHUB_ENV"
           echo "V224_BASE_APK=$BASE/SurveyQuant_v1.0.223_FREE_ANDROID.apk" >> "$GITHUB_ENV"
+          echo "[V224] Patch applied successfully. Source root: $SRC"
 
       - name: Test project removal, CAD-only import and unlimited DXF/DWG parsing
         shell: bash
