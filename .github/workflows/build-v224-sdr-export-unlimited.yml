@@ -1,0 +1,244 @@
+name: Build and publish SurveyQuant v1.0.224 - SDR33 Export and Unlimited Data Extraction
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-v224-sdr-export-unlimited.yml"
+      - "V224_GITHUB_UPLOAD_PACKAGE.zip"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v224-sdr-export-unlimited
+  cancel-in-progress: false
+
+jobs:
+  build_v224:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout V224 upload package
+        uses: actions/checkout@v4
+
+      - name: Set up Python and Node
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install CAD audit dependencies
+        run: python3 -m pip install --disable-pip-version-check ezdxf reportlab Pillow
+
+      - name: Download exact successful V223 source and APK base
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.223-FULL-DXF-FIDELITY-EXACT-SOURCE
+          repository: ${{ github.repository }}
+          run-id: 48858220626
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v223-base
+
+      - name: Apply V224 changes to the exact V223 source
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$RUNNER_TEMP/v223-base"
+          SRC="$RUNNER_TEMP/v224-source"
+          KIT="$RUNNER_TEMP/v224-kit"
+          OUT="$RUNNER_TEMP/v224-release"
+          mkdir -p "$SRC" "$KIT" "$OUT"
+
+          test -s "$BASE/SurveyQuant_v1.0.223_FREE_ANDROID.apk"
+          test -s "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip"
+          unzip -tq "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip"
+          unzip -q "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip" -d "$SRC"
+
+          test -s "$GITHUB_WORKSPACE/V224_GITHUB_UPLOAD_PACKAGE.zip"
+          unzip -tq "$GITHUB_WORKSPACE/V224_GITHUB_UPLOAD_PACKAGE.zip"
+          unzip -q "$GITHUB_WORKSPACE/V224_GITHUB_UPLOAD_PACKAGE.zip" -d "$KIT"
+
+          test -s "$KIT/SurveyQuant_v1.0.224_INDEX.patch"
+          patch --silent --fuzz=0 -p0 -d "$SRC" < "$KIT/SurveyQuant_v1.0.224_INDEX.patch"
+
+          for f in \
+            SurveyQuant_v1.0.224_PROJECTS_TEST.js \
+            SurveyQuant_v1.0.224_EXPORT_TEST.js \
+            SurveyQuant_v1.0.224_PACKAGE_FREE_APK.py \
+            README_V224_AR.md \
+            V224_TEST_REPORT_AR.txt; do
+            test -s "$KIT/$f"
+            cp "$KIT/$f" "$SRC/"
+          done
+
+          echo "V224_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
+          echo "V224_RELEASE_DIR=$OUT" >> "$GITHUB_ENV"
+          echo "V224_BASE_APK=$BASE/SurveyQuant_v1.0.223_FREE_ANDROID.apk" >> "$GITHUB_ENV"
+
+      - name: Test project removal, CAD-only import and unlimited DXF/DWG parsing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile "$V224_SOURCE_DIR/SurveyQuant_v1.0.224_PACKAGE_FREE_APK.py"
+          node --check "$V224_SOURCE_DIR/SurveyQuant_v1.0.224_PROJECTS_TEST.js"
+          node --check "$V224_SOURCE_DIR/SurveyQuant_v1.0.224_EXPORT_TEST.js"
+          node --check "$V224_SOURCE_DIR/SurveyQuant_v1.0.223_LARGE_DXF_TEST.js"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.224_PROJECTS_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.223_PROTECTED_PROJECTS_TEST.js" "$V224_SOURCE_DIR/index.html"
+          python3 "$V224_SOURCE_DIR/SurveyQuant_v1.0.223_MAKE_LARGE_DXF_FIXTURE.py" "$RUNNER_TEMP/V224_LARGE_DXF_TEST.dxf"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.223_LARGE_DXF_TEST.js" "$V224_SOURCE_DIR/index.html" "$RUNNER_TEMP/V224_LARGE_DXF_TEST.dxf"
+
+      - name: Test SDR33, PNT, CSV, TXT, XLSX and exact DXF preservation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.224_EXPORT_TEST.js" "$V224_SOURCE_DIR/index.html"
+
+      - name: Run V223 CAD, PDF, session and project regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.218_UNLIMITED_PDF_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.212_PDF_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.212_REAL_PDF_VECTOR_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.214_REAL_PDF_VECTOR_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.214_LARGE_PDF_TEST.js" "$V224_SOURCE_DIR/index.html"
+          python3 "$V224_SOURCE_DIR/SurveyQuant_v1.0.216_MAKE_EMBEDDED_PDF_FIXTURE.py" "$V224_SOURCE_DIR"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.216_EMBEDDED_PDF_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.216_UNSUPPORTED_PDF_TEST.js" "$V224_SOURCE_DIR/index.html"
+          python3 "$V224_SOURCE_DIR/SurveyQuant_v1.0.214_UI_TEST.py" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.212_CLEAR_SESSION_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.213_INTEGRATION_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.210_BLOCK_INSERT_TEST.js"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE_TEST.js"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.177_POINT_PARSER_TEST.js" "$V224_SOURCE_DIR/index.html"
+          node "$V224_SOURCE_DIR/SurveyQuant_v1.0.177_ANDROID_FILE_BYTES_TEST.js" "$V224_SOURCE_DIR/index.html"
+
+      - name: Audit generated DXF structure and preserved PDF outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$V224_SOURCE_DIR/SurveyQuant_v1.0.212_DXF_AUDIT_TEST.py" "$V224_SOURCE_DIR/v212-pdf-test"
+          python3 "$V224_SOURCE_DIR/SurveyQuant_v1.0.214_DXF_AUDIT_TEST.py" "$V224_SOURCE_DIR"
+          python3 "$V224_SOURCE_DIR/SurveyQuant_v1.0.216_DXF_AUDIT_TEST.py" "$V224_SOURCE_DIR"
+
+      - name: Syntax-check all inline JavaScript blocks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$V224_SOURCE_DIR/index.html" "$RUNNER_TEMP/v224-inline" <<'PY'
+          from pathlib import Path
+          import re, subprocess, sys
+          html=Path(sys.argv[1]).read_text(encoding='utf-8')
+          out=Path(sys.argv[2]); out.mkdir(parents=True,exist_ok=True)
+          count=0
+          for i,m in enumerate(re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>',html,re.I)):
+              attrs,body=m.group(1),m.group(2)
+              if not body.strip() or re.search(r"type\s*=\s*['\"](?:application/json|application/octet-stream|importmap)['\"]",attrs,re.I):
+                  continue
+              p=out/f'inline-{i:04}.js'; p.write_text(body,encoding='utf-8')
+              result=subprocess.run(['node','--check',str(p)],capture_output=True,text=True)
+              if result.returncode:
+                  raise SystemExit(f'Inline JS #{i} failed: {result.stderr}')
+              count+=1
+          if count < 13:
+              raise SystemExit(f'Expected at least 13 inline JS blocks, found {count}')
+          print(f'PASS V224 inline JavaScript syntax: {count} blocks')
+          PY
+
+      - name: Package V224 APK and bump Android version metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$V224_SOURCE_DIR/SurveyQuant_v1.0.224_PACKAGE_FREE_APK.py" \
+            --apk-input "$V224_BASE_APK" \
+            --apk-output "$V224_RELEASE_DIR/SurveyQuant_v1.0.224_UNSIGNED.apk" \
+            --html-to-inject "$V224_SOURCE_DIR/index.html"
+          unzip -tq "$V224_RELEASE_DIR/SurveyQuant_v1.0.224_UNSIGNED.apk"
+          python3 - "$V224_RELEASE_DIR/SurveyQuant_v1.0.224_UNSIGNED.apk" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              html=z.read('assets/index.html').decode('utf-8')
+              manifest=z.read('AndroidManifest.xml')
+          required=['SQ218_UNLIMITED_PDF_GEOMETRY','SQ220_PROJECT_SPECIFIC_FIXES','SQ221_PROJECT_FIXES','SQ222_PROJECT_REPAIRS','SQ223_RAW_DXF_PRESERVE_FULL_GEOMETRY','SQ224_SDR33_EXPORT_UNLIMITED_DXF_DATA_EXTRACTION','const segmentBudget=Number.MAX_SAFE_INTEGER','function sdrText(points=state.data.points)','02TP        ','08TP        ']
+          missing=[x for x in required if x not in html]
+          if missing: raise SystemExit('V224 APK markers missing: '+', '.join(missing))
+          print(f'PASS V224 APK archive: {len(html.encode("utf-8"))} HTML bytes; binary manifest {len(manifest)} bytes.')
+          PY
+
+      - name: Sign, align and verify V224 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SURVEYQUANT_KEYSTORE_BASE64"
+          test -n "$SURVEYQUANT_KEYSTORE_PASSWORD"
+          test -n "$SURVEYQUANT_KEY_ALIAS"
+          test -n "$SURVEYQUANT_KEY_PASSWORD"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -print | sort -V | tail -n 1)"; fi
+          test -x "$SDKMANAGER"
+          set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null; set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "build-tools;35.0.0" >/dev/null
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$V224_RELEASE_DIR/SurveyQuant_v1.0.224_ALIGNED.apk"
+          FINAL="$V224_RELEASE_DIR/SurveyQuant_v1.0.224_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          "$SDK_ROOT/build-tools/35.0.0/zipalign" -f -p 4 "$V224_RELEASE_DIR/SurveyQuant_v1.0.224_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" sign \
+            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --out "$FINAL" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$FINAL"
+          "$SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$FINAL" | grep -E "package: name=.*versionCode='224'.*versionName='1.0.224'"
+          unzip -tq "$FINAL"
+          rm -f "$ALIGNED" "$V224_RELEASE_DIR/SurveyQuant_v1.0.224_UNSIGNED.apk"
+
+      - name: Prepare Arabic report and SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$V224_SOURCE_DIR/__pycache__" "$V224_SOURCE_DIR/v212-pdf-test" "$V224_SOURCE_DIR/v213-pdf-test" "$V224_SOURCE_DIR/v214-pdf-test" "$V224_SOURCE_DIR/v216-pdf-test" "$V224_SOURCE_DIR/v217-path-count-test"
+          rm -f "$V224_SOURCE_DIR/V216_EMBEDDED_IMAGE.pdf" "$V224_SOURCE_DIR/V216_EMBEDDED_IMAGE.jpg" "$RUNNER_TEMP/V224_LARGE_DXF_TEST.dxf"
+          cp "$V224_SOURCE_DIR/README_V224_AR.md" "$V224_RELEASE_DIR/README_V224_AR.md"
+          cp "$V224_SOURCE_DIR/V224_TEST_REPORT_AR.txt" "$V224_RELEASE_DIR/V224_TEST_REPORT_AR.txt"
+          sha256sum "$V224_RELEASE_DIR/SurveyQuant_v1.0.224_FREE_ANDROID.apk" > "$V224_RELEASE_DIR/SHA256SUMS.txt"
+          cat "$V224_RELEASE_DIR/SHA256SUMS.txt"
+
+      - name: Publish immutable V224 GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.224
+          name: SurveyQuant v1.0.224 - SDR33 Export and Unlimited Data Extraction
+          body_path: ${{ runner.temp }}/v224-release/README_V224_AR.md
+          draft: false
+          prerelease: false
+          files: |
+            ${{ runner.temp }}/v224-release/SurveyQuant_v1.0.224_FREE_ANDROID.apk
+            ${{ runner.temp }}/v224-release/README_V224_AR.md
+            ${{ runner.temp }}/v224-release/V224_TEST_REPORT_AR.txt
+            ${{ runner.temp }}/v224-release/SHA256SUMS.txt
+
+      - name: Upload V224 APK and test reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.224-SDR33-EXPORT-UNLIMITED-DATA-EXTRACTION
+          path: |
+            ${{ runner.temp }}/v224-release/SurveyQuant_v1.0.224_FREE_ANDROID.apk
+            ${{ runner.temp }}/v224-release/README_V224_AR.md
+            ${{ runner.temp }}/v224-release/V224_TEST_REPORT_AR.txt
+            ${{ runner.temp }}/v224-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
