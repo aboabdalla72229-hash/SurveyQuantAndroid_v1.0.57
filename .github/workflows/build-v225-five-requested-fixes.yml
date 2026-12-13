@@ -1,0 +1,233 @@
+name: Build and publish SurveyQuant v1.0.225 - Five Requested Project Fixes
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-v225-five-requested-fixes.yml"
+      - "V225_GITHUB_UPLOAD_PACKAGE.zip"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v225-five-requested-fixes
+  cancel-in-progress: false
+
+jobs:
+  build_v225:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout V225 package
+        uses: actions/checkout@v4
+
+      - name: Set up Python and Node
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install CAD audit dependencies
+        run: python3 -m pip install --disable-pip-version-check ezdxf reportlab Pillow
+
+      - name: Download exact V223 source and successful V224 APK base
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.223-FULL-DXF-FIDELITY-EXACT-SOURCE
+          repository: ${{ github.repository }}
+          run-id: 48858220626
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v223-base
+
+      - name: Download successful V224 release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.224-SDR33-EXPORT-UNLIMITED-DATA-EXTRACTION
+          repository: ${{ github.repository }}
+          run-id: 48972019549
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v224-apk
+
+      - name: Assemble V225 source without touching unrelated projects
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/v223-base"
+          SRC_EXTRACT="$RUNNER_TEMP/v223-source-extracted"
+          OUT="$RUNNER_TEMP/v225-release"
+          KIT_EXTRACT="$RUNNER_TEMP/v225-kit"
+          mkdir -p "$SRC_EXTRACT" "$OUT" "$KIT_EXTRACT"
+          test -s "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip"
+          test -s "$RUNNER_TEMP/v224-apk/SurveyQuant_v1.0.224_FREE_ANDROID.apk"
+          unzip -tq "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip"
+          unzip -q "$BASE/SurveyQuant_v1.0.223_FREE_SOURCE_PATCH.zip" -d "$SRC_EXTRACT"
+          mapfile -t INDEX_FILES < <(find "$SRC_EXTRACT" -type f -name index.html -print)
+          if [[ ${#INDEX_FILES[@]} -ne 1 ]]; then
+            echo "Expected one V223 index.html, found ${#INDEX_FILES[@]}"; exit 1
+          fi
+          SRC="$(dirname "${INDEX_FILES[0]}")"
+          unzip -tq "$GITHUB_WORKSPACE/V225_GITHUB_UPLOAD_PACKAGE.zip"
+          unzip -q "$GITHUB_WORKSPACE/V225_GITHUB_UPLOAD_PACKAGE.zip" -d "$KIT_EXTRACT"
+          mapfile -t NEW_INDEX < <(find "$KIT_EXTRACT" -type f -name index.html -print)
+          if [[ ${#NEW_INDEX[@]} -ne 1 ]]; then
+            echo "Expected one complete V225 index.html, found ${#NEW_INDEX[@]}"; exit 1
+          fi
+          cp "${NEW_INDEX[0]}" "$SRC/index.html"
+          for f in SurveyQuant_v1.0.225_PROJECT_SCOPE_TEST.js SurveyQuant_v1.0.225_FEATURES_TEST.js SurveyQuant_v1.0.225_BOARD_TEST.js SurveyQuant_v1.0.225_PACKAGE_FREE_APK.py README_V225_AR.md V225_TEST_REPORT_AR.txt; do
+            mapfile -t MATCHES < <(find "$KIT_EXTRACT" -type f -name "$f" -print)
+            if [[ ${#MATCHES[@]} -ne 1 || ! -s "${MATCHES[0]}" ]]; then echo "Missing or duplicate package file: $f"; exit 1; fi
+            cp "${MATCHES[0]}" "$SRC/$f"
+          done
+          echo "V225_SOURCE_DIR=$SRC" >> "$GITHUB_ENV"
+          echo "V225_RELEASE_DIR=$OUT" >> "$GITHUB_ENV"
+          echo "V225_BASE_APK=$RUNNER_TEMP/v224-apk/SurveyQuant_v1.0.224_FREE_ANDROID.apk" >> "$GITHUB_ENV"
+          echo "V225 source assembled at $SRC"
+
+      - name: Test the five requested projects and strict scope isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check "$V225_SOURCE_DIR/SurveyQuant_v1.0.225_PROJECT_SCOPE_TEST.js"
+          node --check "$V225_SOURCE_DIR/SurveyQuant_v1.0.225_FEATURES_TEST.js"
+          node --check "$V225_SOURCE_DIR/SurveyQuant_v1.0.225_BOARD_TEST.js"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.225_PROJECT_SCOPE_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.225_FEATURES_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.225_BOARD_TEST.js" "$V225_SOURCE_DIR/index.html"
+          python3 -m py_compile "$V225_SOURCE_DIR/SurveyQuant_v1.0.225_PACKAGE_FREE_APK.py"
+
+      - name: Run PDF, CAD, session and compatibility regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.218_UNLIMITED_PDF_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.212_PDF_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.212_REAL_PDF_VECTOR_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.214_REAL_PDF_VECTOR_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.214_LARGE_PDF_TEST.js" "$V225_SOURCE_DIR/index.html"
+          python3 "$V225_SOURCE_DIR/SurveyQuant_v1.0.216_MAKE_EMBEDDED_PDF_FIXTURE.py" "$V225_SOURCE_DIR"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.216_EMBEDDED_PDF_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.216_UNSUPPORTED_PDF_TEST.js" "$V225_SOURCE_DIR/index.html"
+          python3 "$V225_SOURCE_DIR/SurveyQuant_v1.0.214_UI_TEST.py" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.212_CLEAR_SESSION_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.210_BLOCK_INSERT_TEST.js"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.209_AUTOMATIC_DATA_TEST.js"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.177_CAD_ENGINE_TEST.js"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.177_POINT_PARSER_TEST.js" "$V225_SOURCE_DIR/index.html"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.177_ANDROID_FILE_BYTES_TEST.js" "$V225_SOURCE_DIR/index.html"
+
+      - name: Test large DXF and audit inline JavaScript
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$V225_SOURCE_DIR/SurveyQuant_v1.0.223_MAKE_LARGE_DXF_FIXTURE.py" "$RUNNER_TEMP/V225_LARGE_DXF_TEST.dxf"
+          node "$V225_SOURCE_DIR/SurveyQuant_v1.0.223_LARGE_DXF_TEST.js" "$V225_SOURCE_DIR/index.html" "$RUNNER_TEMP/V225_LARGE_DXF_TEST.dxf"
+          python3 - "$V225_SOURCE_DIR/index.html" "$RUNNER_TEMP/v225-inline" <<'PY'
+          from pathlib import Path
+          import re, subprocess, sys
+          html=Path(sys.argv[1]).read_text(encoding='utf-8')
+          out=Path(sys.argv[2]); out.mkdir(parents=True,exist_ok=True)
+          count=0
+          for i,m in enumerate(re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>',html,re.I)):
+              attrs,body=m.group(1),m.group(2)
+              if not body.strip() or re.search(r'type\s*=\s*[\"\'](?:application/json|application/octet-stream|importmap)[\"\']',attrs,re.I): continue
+              p=out/f'inline-{i:04}.js'; p.write_text(body,encoding='utf-8')
+              r=subprocess.run(['node','--check',str(p)],capture_output=True,text=True)
+              if r.returncode: raise SystemExit(f'Inline JS #{i} failed: {r.stderr}')
+              count+=1
+          if count < 13: raise SystemExit(f'Expected at least 13 inline JS blocks, found {count}')
+          print(f'PASS V225 inline JavaScript syntax: {count} blocks')
+          PY
+
+      - name: Audit DXF output structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$V225_SOURCE_DIR/SurveyQuant_v1.0.212_DXF_AUDIT_TEST.py" "$V225_SOURCE_DIR/v212-pdf-test"
+          python3 "$V225_SOURCE_DIR/SurveyQuant_v1.0.214_DXF_AUDIT_TEST.py" "$V225_SOURCE_DIR"
+          python3 "$V225_SOURCE_DIR/SurveyQuant_v1.0.216_DXF_AUDIT_TEST.py" "$V225_SOURCE_DIR"
+
+      - name: Package V225 APK and verify app payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$V225_SOURCE_DIR/SurveyQuant_v1.0.225_PACKAGE_FREE_APK.py" --apk-input "$V225_BASE_APK" --apk-output "$V225_RELEASE_DIR/SurveyQuant_v1.0.225_UNSIGNED.apk" --html-to-inject "$V225_SOURCE_DIR/index.html"
+          unzip -tq "$V225_RELEASE_DIR/SurveyQuant_v1.0.225_UNSIGNED.apk"
+          python3 - "$V225_RELEASE_DIR/SurveyQuant_v1.0.225_UNSIGNED.apk" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              html=z.read('assets/index.html').decode('utf-8')
+              manifest=z.read('AndroidManifest.xml')
+          required=['SQ225_FIVE_REQUESTED_PROJECT_FIXES','SQ218_UNLIMITED_PDF_GEOMETRY','SQ220_PROJECT_SPECIFIC_FIXES','SQ221_PROJECT_FIXES','SQ222_PROJECT_REPAIRS','SQ223_RAW_DXF_PRESERVE_FULL_GEOMETRY','const segmentBudget=Number.MAX_SAFE_INTEGER','function sdrText(points=state.data.points)']
+          missing=[x for x in required if x not in html]
+          if missing: raise SystemExit('V225 APK markers missing: '+', '.join(missing))
+          print(f'PASS V225 APK archive: {len(html.encode())} HTML bytes; binary manifest {len(manifest)} bytes')
+          PY
+
+      - name: Sign, align and verify V225 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SURVEYQUANT_KEYSTORE_BASE64"; test -n "$SURVEYQUANT_KEYSTORE_PASSWORD"; test -n "$SURVEYQUANT_KEY_ALIAS"; test -n "$SURVEYQUANT_KEY_PASSWORD"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -print | sort -V | tail -n 1)"; fi
+          test -x "$SDKMANAGER"
+          set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null; set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "build-tools;35.0.0" >/dev/null
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$V225_RELEASE_DIR/SurveyQuant_v1.0.225_ALIGNED.apk"
+          FINAL="$V225_RELEASE_DIR/SurveyQuant_v1.0.225_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          "$SDK_ROOT/build-tools/35.0.0/zipalign" -f -p 4 "$V225_RELEASE_DIR/SurveyQuant_v1.0.225_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" sign --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD --out "$FINAL" "$ALIGNED"
+          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$FINAL"
+          "$SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$FINAL" | grep -E "package: name=.*versionCode='225'.*versionName='1.0.225'"
+          unzip -tq "$FINAL"
+          rm -f "$ALIGNED" "$V225_RELEASE_DIR/SurveyQuant_v1.0.225_UNSIGNED.apk"
+
+      - name: Prepare report and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$V225_SOURCE_DIR/__pycache__" "$V225_SOURCE_DIR/v212-pdf-test" "$V225_SOURCE_DIR/v213-pdf-test" "$V225_SOURCE_DIR/v214-pdf-test" "$V225_SOURCE_DIR/v216-pdf-test" "$V225_SOURCE_DIR/v217-path-count-test"
+          cp "$V225_SOURCE_DIR/README_V225_AR.md" "$V225_RELEASE_DIR/README_V225_AR.md"
+          cp "$V225_SOURCE_DIR/V225_TEST_REPORT_AR.txt" "$V225_RELEASE_DIR/V225_TEST_REPORT_AR.txt"
+          sha256sum "$V225_RELEASE_DIR/SurveyQuant_v1.0.225_FREE_ANDROID.apk" > "$V225_RELEASE_DIR/SHA256SUMS.txt"
+          cat "$V225_RELEASE_DIR/SHA256SUMS.txt"
+
+      - name: Publish immutable V225 GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.225
+          name: SurveyQuant v1.0.225 - Five Requested Project Fixes
+          body_path: ${{ runner.temp }}/v225-release/README_V225_AR.md
+          draft: false
+          prerelease: false
+          files: |
+            ${{ runner.temp }}/v225-release/SurveyQuant_v1.0.225_FREE_ANDROID.apk
+            ${{ runner.temp }}/v225-release/README_V225_AR.md
+            ${{ runner.temp }}/v225-release/V225_TEST_REPORT_AR.txt
+            ${{ runner.temp }}/v225-release/SHA256SUMS.txt
+
+      - name: Upload V225 APK and reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.225-FIVE-REQUESTED-PROJECT-FIXES
+          path: |
+            ${{ runner.temp }}/v225-release/SurveyQuant_v1.0.225_FREE_ANDROID.apk
+            ${{ runner.temp }}/v225-release/README_V225_AR.md
+            ${{ runner.temp }}/v225-release/V225_TEST_REPORT_AR.txt
+            ${{ runner.temp }}/v225-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
