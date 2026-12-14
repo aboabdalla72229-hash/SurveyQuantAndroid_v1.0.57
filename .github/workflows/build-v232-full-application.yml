@@ -21,6 +21,7 @@ jobs:
   build_v232:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+
     env:
       SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
       SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
@@ -31,7 +32,6 @@ jobs:
       - name: Checkout application build package
         uses: actions/checkout@v4
 
-      # V231 is fetched from its verified Actions artifact.
       - name: Download the exact signed V231 base APK
         uses: actions/download-artifact@v4
         with:
@@ -55,31 +55,21 @@ jobs:
         with:
           node-version: "22"
 
-      # Android SDK setup is handled manually.
-      # Do not add android-actions/setup-android here.
       - name: Install Android build tools
         shell: bash
         run: |
           set -Eeuo pipefail
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-
           test -d "$SDK_ROOT" || {
-            echo "ERROR: Android SDK directory not found: $SDK_ROOT"
+            echo "ERROR: Android SDK not found: $SDK_ROOT"
             exit 1
           }
 
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" \
-            -path '*/bin/sdkmanager' \
-            -type f -print | sort -V | tail -n 1)"
-
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
           test -x "$SDKMANAGER" || {
-            echo "ERROR: Android sdkmanager was not found under $SDK_ROOT/cmdline-tools."
+            echo "ERROR: sdkmanager not found"
             exit 1
           }
-
-          echo "Using Android SDK: $SDK_ROOT"
-          echo "Using sdkmanager: $SDKMANAGER"
 
           {
             echo "ANDROID_HOME=$SDK_ROOT"
@@ -100,35 +90,15 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Extract the complete V232 build input package
+      - name: Extract and validate the complete V232 build package
         shell: bash
         run: |
-              - name: Correct the false-negative SheetJS marker check
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          python3 - "$BUILD_DIR/SQ232_PATCH_APK.py" <<'PY'
-          from pathlib import Path
-          import sys
-
-          script = Path(sys.argv[1])
-          source = script.read_text(encoding="utf-8")
-
-          old = '    if len(xlsx) < 100_000 or b"XLSX" not in xlsx[:250_000]:'
-          new = '    if len(xlsx) < 100_000:'
-
-          if source.count(old) != 1:
-              raise SystemExit("ERROR: Expected SheetJS check was not found.")
-
-          script.write_text(source.replace(old, new, 1), encoding="utf-8")
-          print("PASS: Corrected SheetJS validation.")
-          PY
           set -Eeuo pipefail
 
           PACKAGE="V232_FULL_APPLICATION_BUILD_PACKAGE.zip"
 
           test -s "$PACKAGE" || {
-            echo "ERROR: Missing $PACKAGE in the repository root."
+            echo "ERROR: Missing $PACKAGE"
             exit 1
           }
 
@@ -136,6 +106,7 @@ jobs:
 
           BUILD="$RUNNER_TEMP/v232-build"
           RELEASE="$RUNNER_TEMP/v232-release"
+          BASE_DIR="$RUNNER_TEMP/v231-base"
 
           mkdir -p "$BUILD" "$RELEASE"
           unzip -q "$PACKAGE" -d "$BUILD"
@@ -149,26 +120,59 @@ jobs:
             "TRAVERSE.jpg"; do
 
             test -s "$BUILD/$item" || {
-              echo "ERROR: Missing required package file: $item"
+              echo "ERROR: Missing package file: $item"
               exit 1
             }
           done
 
           file "$BUILD/TRAVERSE.jpg"
 
-          BASE_DIR="$RUNNER_TEMP/v231-base"
           BASE_APK="$BASE_DIR/SurveyQuant_v1.0.231_FREE_ANDROID.apk"
 
           test -s "$BASE_APK" || {
-            echo "ERROR: V231 APK was not found in downloaded Actions artifact."
+            echo "ERROR: V231 APK missing from downloaded artifact"
             exit 1
           }
 
           (cd "$BASE_DIR" && sha256sum --check "$BUILD/BASE_APK_SHA256.txt")
 
-          echo "BUILD_DIR=$BUILD" >> "$GITHUB_ENV"
-          echo "RELEASE_DIR=$RELEASE" >> "$GITHUB_ENV"
-          echo "BASE_APK=$BASE_APK" >> "$GITHUB_ENV"
+          {
+            echo "BUILD_DIR=$BUILD"
+            echo "RELEASE_DIR=$RELEASE"
+            echo "BASE_APK=$BASE_APK"
+          } >> "$GITHUB_ENV"
+
+      - name: Correct the false-negative SheetJS marker check
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          python3 - "$BUILD_DIR/SQ232_PATCH_APK.py" <<'PY'
+          from pathlib import Path
+          import sys
+
+          script = Path(sys.argv[1])
+          source = script.read_text(encoding="utf-8")
+
+          old = '    if len(xlsx) < 100_000 or b"XLSX" not in xlsx[:250_000]:'
+          new = '    if len(xlsx) < 100_000:'
+
+          if old not in source:
+              if new in source:
+                  print("PASS: SheetJS validation already corrected.")
+              else:
+                  raise SystemExit("ERROR: Expected SheetJS validation line not found.")
+          else:
+              if source.count(old) != 1:
+                  raise SystemExit("ERROR: SheetJS validation line is ambiguous.")
+
+              script.write_text(
+                  source.replace(old, new, 1),
+                  encoding="utf-8"
+              )
+
+              print("PASS: Corrected SheetJS validation.")
+          PY
 
       - name: Confirm the downloaded base is the signed V231 application
         shell: bash
@@ -176,19 +180,18 @@ jobs:
           set -Eeuo pipefail
 
           AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
-          BASE="$BASE_APK"
 
-          unzip -tq "$BASE"
+          unzip -tq "$BASE_APK"
 
-          BADGING="$("$AAPT" dump badging "$BASE")"
+          BADGING="$("$AAPT" dump badging "$BASE_APK")"
 
           printf '%s\n' "$BADGING" | grep -Eq \
             "versionCode='231'.*versionName='1\\.0\\.231'" || {
-              echo "ERROR: Bundled base APK is not version 1.0.231."
+              echo "ERROR: Base APK is not version 1.0.231."
               exit 1
           }
 
-          echo "$BADGING" | head -n 1
+          printf '%s\n' "$BADGING" | head -n 1
 
       - name: Download and validate the offline Excel library
         shell: bash
@@ -211,7 +214,7 @@ jobs:
           const assert = require('node:assert/strict');
           const XLSX = require(process.argv[2]);
 
-          assert.equal(XLSX.version, '0.20.3', 'Unexpected SheetJS version');
+          assert.equal(XLSX.version, '0.20.3');
 
           const wb = XLSX.utils.book_new();
 
@@ -236,14 +239,14 @@ jobs:
               read.Sheets[read.SheetNames[0]]
             );
 
-            assert(csv.includes('576761.446'), `${bookType} Easting round-trip failed`);
-            assert(csv.includes('858279.357'), `${bookType} Northing round-trip failed`);
+            assert(csv.includes('576761.446'));
+            assert(csv.includes('858279.357'));
           }
 
-          console.log('PASS: SheetJS 0.20.3 XLSX/XLS read-write round-trip');
+          console.log('PASS: SheetJS XLSX/XLS round-trip');
           NODE
 
-      - name: Test V232 traverse math, imports, exports and source syntax
+      - name: Test traverse math, imports, exports and source syntax
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -277,7 +280,7 @@ jobs:
             --base "$BASE_APK" \
             --patched "$RELEASE_DIR/SurveyQuant_v1.0.232_UNSIGNED.apk"
 
-      - name: Test the actual patched APK HTML and all inline JavaScript
+      - name: Test the actual patched APK HTML and inline JavaScript
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -296,29 +299,39 @@ jobs:
           with zipfile.ZipFile(apk) as z:
               html = z.read('assets/index.html').decode('utf-8')
 
-              assert 'Level by Layer' in html
-              assert 'TRAVERSE.jpg' in html
-              assert 'xlsx.full.min.js' in html
-              assert 'XLSX.read' in html
-              assert 'SQ232_TRAVERSE_PROJECT_BOWDITCH_LEVEL_BY_LAYER' in html
-              assert 'sq232-required-update' in html
-              assert 'sq232-weekly-review' in html
-              assert 'SurveyQuantV228' in html and 'getPicked' in html
-              assert 'profileTargetCurves' in html
-              assert 'buildProfileDXFWithOriginal' in html
-              assert 'SurveyQuantV177Addendum' in html
-              assert 'parsePointFiles' in html
+              required = [
+                  'Level by Layer',
+                  'TRAVERSE.jpg',
+                  'xlsx.full.min.js',
+                  'XLSX.read',
+                  'SQ232_TRAVERSE_PROJECT_BOWDITCH_LEVEL_BY_LAYER',
+                  'sq232-required-update',
+                  'sq232-weekly-review',
+                  'SurveyQuantV228',
+                  'getPicked',
+                  'profileTargetCurves',
+                  'buildProfileDXFWithOriginal',
+                  'SurveyQuantV177Addendum',
+                  'parsePointFiles'
+              ]
+
+              for marker in required:
+                  assert marker in html, f'Missing marker: {marker}'
 
               out = Path(tempfile.mkdtemp(prefix='sq232-inline-'))
               count = 0
 
               for i, m in enumerate(
-                  re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>', html, re.I)
+                  re.finditer(
+                      r'<script\b([^>]*)>([\s\S]*?)</script\s*>',
+                      html,
+                      re.I
+                  )
               ):
                   attrs, body = m.group(1), m.group(2)
 
                   if not body.strip() or re.search(
-                      r"type\s*=\s*['\"](?:application/json|application/octet-stream|importmap)['\"]",
+                      r"""type\s*=\s*['"](?:application/json|application/octet-stream|importmap)['"]""",
                       attrs,
                       re.I
                   ):
@@ -342,13 +355,13 @@ jobs:
 
               if count < 16:
                   raise SystemExit(
-                      f'Expected at least 16 inline JavaScript blocks, found {count}'
+                      f'Expected at least 16 inline JS blocks, found {count}'
                   )
 
               html_file = out / 'patched-index.html'
               html_file.write_text(html, encoding='utf-8')
 
-              print(f'PASS: {count} inline JavaScript blocks parse successfully')
+              print(f'PASS: {count} inline JavaScript blocks parse')
 
           subprocess.run([
               'node',
@@ -357,7 +370,7 @@ jobs:
               str(html_file)
           ], check=True)
 
-          print('PASS: actual patched APK contains the integrated V232 projects and app hooks')
+          print('PASS: patched APK integration markers and hooks')
           PY
 
       - name: Align, sign and verify update compatibility
@@ -409,7 +422,7 @@ jobs:
             | head -n 1)"
 
           test -n "$BASE_CERT" && test "$BASE_CERT" = "$NEW_CERT" || {
-            echo "ERROR: V232 signing certificate does not match V231. Update installation would fail."
+            echo "ERROR: V232 signing certificate differs from V231."
             exit 1
           }
 
@@ -427,19 +440,19 @@ jobs:
             | head -n 1)"
 
           test -n "$BASE_PACKAGE" && test "$BASE_PACKAGE" = "$NEW_PACKAGE" || {
-            echo "ERROR: Android package ID changed between V231 and V232."
+            echo "ERROR: Android package ID changed."
             exit 1
           }
 
           printf '%s\n' "$NEW_BADGING" | grep -Eq \
             "versionCode='232'.*versionName='1\\.0\\.232'" || {
-              echo "ERROR: APK manifest does not report versionCode 232 / versionName 1.0.232."
+              echo "ERROR: APK manifest is not version 1.0.232."
               exit 1
           }
 
           unzip -tq "$FINAL"
 
-          echo "PASS: V232 is the same Android package and signing certificate as V231 ($NEW_PACKAGE / $NEW_CERT)"
+          echo "PASS: V232 uses V231 package ID and signing certificate."
 
           rm -f "$ALIGNED" "$UNSIGNED" "$STORE"
 
@@ -451,26 +464,22 @@ jobs:
           cat > "$RELEASE_DIR/README_V232_FULL_BUILD_AR.md" <<'EOF'
           # SurveyQuant v1.0.232 - التطبيق الكامل مع الترافيرس
 
-          ## ما تم دمجه داخل APK واحدة
-          - مشروع الترافيرس مضاف إلى قائمة مشروعات التطبيق نفسها، وليس تطبيق Android مستقلًا.
-          - استيراد SDR وPNT وTXT وCSV وExcel XLS/XLSX وDXF/DWG.
-          - تحديد البداية والنهاية، والاختيار اليدوي لترتيب المسار، والتكبير والتحريك باللمس.
-          - حساب خطأ الإغلاق وتوزيعه بطريقة Bowditch وفق أطوال الأضلاع، وإخراج جدول الإحداثيات المصححة.
-          - تصدير DXF وجدول مقارنة وملفات SDR33 وPNT وTXT وCSV وXLS وXLSX.
-          - إعدادات مستقلة محفوظة لمشروع الترافيرس فقط.
-          - إضافة أيقونة TRAVERSE.jpg داخل assets/project-icons في التطبيق.
-          - إضافة قارئ Excel إلى ملفات التطبيق ليعمل دون تنزيل مكتبة عند الاستخدام.
-          - إضافة أمر Level by Layer عند مواقع Snap المحددة، مع الاعتماد على دوال CAD الموجودة في V231.
-          - فحص التحديث الإلزامي عند فتح V232 مع اتصال الإنترنت، وتذكير التقييم أسبوعيًا.
+          ## الدمج داخل التطبيق
+          - مشروع الترافيرس مدمج في قائمة مشروعات SurveyQuant نفسها، وليس تطبيق Android منفصلًا.
+          - يدعم استيراد SDR وPNT وTXT وCSV وExcel XLS/XLSX.
+          - إنشاء لوحة DXF مستقلة وتصدير ملفات الإحداثيات بصيغ SDR وPNT وTXT وCSV وXLS وXLSX.
+          - إعدادات مستقلة خاصة بمشروع الترافيرس.
+          - إضافة أيقونة TRAVERSE.jpg إلى موارد التطبيق.
+          - تضمين مكتبة Excel للعمل دون تنزيلها عند الاستخدام.
 
           ## الحفاظ على التطبيق والتحديث
-          تم استخدام APK V231 الموقعة كأساس، مع الإبقاء على اسم حزمة Android وشهادة التوقيع نفسها. يوقف البناء نفسه إذا اختلفت شهادة V232 عن شهادة V231؛ لا تنشر APK بتوقيع مختلف.
+          تم استخدام APK V231 كأساس. يتحقق البناء من بقاء اسم حزمة Android وشهادة التوقيع نفسيهما حتى يمكن تثبيت V232 كتحديث فوق V231.
 
           ## الاختبارات
-          اختبارات حسابات Bowditch والإغلاق والمسار العكسي، وتصدير الإحداثيات وكيانات DXF، وقراءة وكتابة XLS/XLSX، وصياغة JavaScript، والتحقق من محتوى APK وحفظ بقية ملفاتها بايتًا ببايت، ثم فحص محاذاة APK وتوقيعها ورقم الإصدار.
+          اختبارات حسابات الترافيرس والاستيراد والتصدير وقراءة وكتابة XLS/XLSX وصياغة JavaScript وفحص محتويات APK والحفاظ على ملفات التطبيق الأصلية، ثم محاذاة APK وتوقيعها والتحقق من رقم الإصدار.
 
-          ## ملاحظة تقنية
-          هذه حزمة بناء متكاملة لإنتاج APK واحدة من APK V231 الموقعة مع ملفات V232 المدمجة. وهي ليست مشروع Android Gradle الأصلي؛ لم يُرفق مصدر Gradle الكامل ضمن الملفات المتاحة.
+          ## ملاحظة
+          هذا مسار بناء يدمج ملفات V232 داخل APK V231. يجب أن تتضمن حزمة ZIP سكربت الدمج واختباراته وملف الأيقونة وبصمة APK الأساسية.
           EOF
 
           cp "$BUILD_DIR/SQ232_TRAVERSE_REGRESSION_TEST.js" "$RELEASE_DIR/"
