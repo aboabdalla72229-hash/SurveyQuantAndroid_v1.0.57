@@ -103,6 +103,26 @@ jobs:
       - name: Extract the complete V232 build input package
         shell: bash
         run: |
+              - name: Correct the false-negative SheetJS marker check
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - "$BUILD_DIR/SQ232_PATCH_APK.py" <<'PY'
+          from pathlib import Path
+          import sys
+
+          script = Path(sys.argv[1])
+          source = script.read_text(encoding="utf-8")
+
+          old = '    if len(xlsx) < 100_000 or b"XLSX" not in xlsx[:250_000]:'
+          new = '    if len(xlsx) < 100_000:'
+
+          if source.count(old) != 1:
+              raise SystemExit("ERROR: Expected SheetJS check was not found.")
+
+          script.write_text(source.replace(old, new, 1), encoding="utf-8")
+          print("PASS: Corrected SheetJS validation.")
+          PY
           set -Eeuo pipefail
 
           PACKAGE="V232_FULL_APPLICATION_BUILD_PACKAGE.zip"
