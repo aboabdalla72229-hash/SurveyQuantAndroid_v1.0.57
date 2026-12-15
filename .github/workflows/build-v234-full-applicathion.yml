@@ -632,16 +632,47 @@ jobs:
           test -n "$PACKAGE"
           echo "Testing package: $PACKAGE"
 
+          ACTIVITY="$(printf '%s\n' "$BADGING" | sed -n "s/^launchable-activity: name='\\([^']*\\)'.*/\\1/p" | head -n 1)"
+          if [ -z "$ACTIVITY" ]; then
+            ACTIVITY="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$PACKAGE" 2>/dev/null | tr -d '\r' | tail -n 1)"
+          fi
+          test -n "$ACTIVITY" || {
+            echo 'FAIL: no launcher activity found in the APK.'
+            echo 'V233=FAIL_NO_LAUNCHER_ACTIVITY' | tee -a "$STATUS"
+            exit 1
+          }
+          if [[ "$ACTIVITY" == */* ]]; then
+            COMPONENT="$ACTIVITY"
+          else
+            case "$ACTIVITY" in
+              .*) ACTIVITY="$PACKAGE$ACTIVITY" ;;
+            esac
+            COMPONENT="$PACKAGE/$ACTIVITY"
+          fi
+          echo "Launching explicit component: $COMPONENT"
+
           adb uninstall "$PACKAGE" >/dev/null 2>&1 || true
           adb install "$APK"
           adb logcat -c
-          adb shell monkey -p "$PACKAGE" 1
+          if ! timeout 60s adb shell am start -W -n "$COMPONENT" > "$RELEASE/android-emulator-v233-launch.txt" 2>&1; then
+            cat "$RELEASE/android-emulator-v233-launch.txt" || true
+            adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt" || true
+            echo 'V233=FAIL_APP_DID_NOT_START' | tee -a "$STATUS"
+            exit 1
+          fi
+          cat "$RELEASE/android-emulator-v233-launch.txt"
+          if ! tr -d '\r' < "$RELEASE/android-emulator-v233-launch.txt" | grep -Eq '^Status: ok$'; then
+            adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt" || true
+            echo 'FAIL: Android ActivityManager did not confirm launch.'
+            echo 'V233=FAIL_ACTIVITY_MANAGER_LAUNCH' | tee -a "$STATUS"
+            exit 1
+          fi
 
           PID=''
-          for i in $(seq 1 90); do
+          for i in $(seq 1 30); do
             PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r\n' || true)"
             if [ -n "$PID" ]; then break; fi
-            sleep 2
+            sleep 1
           done
           if [ -z "$PID" ]; then
             adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt" || true
@@ -686,12 +717,27 @@ jobs:
           bash -n "$GITHUB_WORKSPACE/.github/scripts/v234-emulator-test.sh"
           echo 'PASS: emulator test script syntax.'
 
+      - name: Enable KVM hardware acceleration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/kvm || {
+            echo "ERROR: /dev/kvm is not available on this GitHub runner."
+            echo "Use a GitHub-hosted runner that supports KVM hardware acceleration."
+            exit 1
+          }
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          ls -l /dev/kvm
+          echo "PASS: KVM is accessible; software TCG fallback is disabled."
+
       - name: Test V234 candidate on Android emulator
         id: emulator
         uses: reactivecircus/android-emulator-runner@v2
         continue-on-error: true
         env:
-          ANDROID_I_WANT_MY_TCG: "yes"
           SURVEYQUANT_RELEASE_DIR: ${{ runner.temp }}/v234-release
         with:
           api-level: 34
@@ -701,7 +747,8 @@ jobs:
           cores: 2
           ram-size: 4096M
           heap-size: 512M
-          emulator-boot-timeout: 1200
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
           script: bash "$GITHUB_WORKSPACE/.github/scripts/v234-emulator-test.sh"
@@ -738,7 +785,7 @@ jobs:
             echo '- Creates a self-contained repair utility and repairs the damaged Android DEX method using the known-good V231 DEX layout.'
             echo '- Verifies both classes.dex and classes2.dex against the repaired V231 DEX files.'
             echo '- Runs Traverse, UI, CAD-limit and icon-observer regression tests.'
-            echo '- Requires install, launch, 45-second process stability and foreground activity on Android emulator.'
+            echo '- Enables KVM hardware acceleration; launches MainActivity directly and requires 45-second process stability plus foreground activity.'
             echo '- Does not publish a GitHub Release or update the website.'
             echo '- Real-device tests and representative real DWG/DXF files are still required.'
           } > "$RELEASE/README_V234_AR.md"
@@ -760,6 +807,7 @@ jobs:
             ${{ runner.temp }}/v234-release/build-status.txt
             ${{ runner.temp }}/v234-release/emulator-status.txt
             ${{ runner.temp }}/v234-release/emulator-console.txt
+            ${{ runner.temp }}/v234-release/android-emulator-v233-launch.txt
             ${{ runner.temp }}/v234-release/android-emulator-v233-logcat.txt
             ${{ runner.temp }}/v234-release/android-emulator-v233-app-logcat.txt
             ${{ runner.temp }}/v234-release/android-emulator-v233-activities.txt
