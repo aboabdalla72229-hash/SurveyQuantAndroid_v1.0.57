@@ -161,11 +161,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/v234-build"
           cat > "$RUNNER_TEMP/v234-build/SQ234_REPAIR_DEX.py" <<'PYREPAIR'
           #!/usr/bin/env python3
-          """Repair the V232 DEX method stub without corrupting DEX code-item boundaries.
-          
+          """Repair the V232 DEX method stub without corrupting DEX structures.
+
           Uses the known-good V231 classes.dex layout, replaces only the device-ID method
-          body and an equal-length string literal, and preserves the original try/catch
-          records and code-item size.
+          body, preserves every string_data_item and original try/catch record, and checks
+          the DEX-required UTF-16 ordering of string_ids before writing the APK.
           """
           from __future__ import annotations
           import argparse
@@ -192,6 +192,7 @@ jobs:
                       raise ValueError("Unsupported DEX header size")
                   if struct.unpack_from("<I", self.b, 40)[0] != 0x12345678:
                       raise ValueError("Unsupported DEX endian tag")
+                  self.validate_string_ids_order()
           
               def u16(self, off: int) -> int:
                   return struct.unpack_from("<H", self.b, off)[0]
@@ -211,6 +212,50 @@ jobs:
                       if shift > 35:
                           raise ValueError("Invalid ULEB128")
           
+              def validate_string_ids_order(self) -> None:
+                  count = self.u32(56)
+                  ids_off = self.u32(60)
+                  if count and (ids_off < 112 or ids_off + count * 4 > len(self.b)):
+                      raise ValueError("DEX string_ids table is outside the file")
+                  previous = None
+                  for index in range(count):
+                      data_off = self.u32(ids_off + index * 4)
+                      if data_off <= 0 or data_off >= len(self.b):
+                          raise ValueError(f"DEX string_data offset is invalid at index {index}")
+                      utf16_size, pos = self.uleb(data_off)
+                      end = self.b.find(0, pos)
+                      if end < 0:
+                          raise ValueError(f"Unterminated DEX string at index {index}")
+                      raw = self.b[pos:end]
+                      units = []
+                      j = 0
+                      while j < len(raw):
+                          first = raw[j]
+                          j += 1
+                          if first < 0x80:
+                              unit = first
+                          elif (first & 0xE0) == 0xC0 and j < len(raw):
+                              second = raw[j]
+                              j += 1
+                              if (second & 0xC0) != 0x80:
+                                  raise ValueError(f"Invalid MUTF-8 continuation at string {index}")
+                              unit = ((first & 0x1F) << 6) | (second & 0x3F)
+                          elif (first & 0xF0) == 0xE0 and j + 1 < len(raw):
+                              second, third = raw[j], raw[j + 1]
+                              j += 2
+                              if (second & 0xC0) != 0x80 or (third & 0xC0) != 0x80:
+                                  raise ValueError(f"Invalid MUTF-8 continuation at string {index}")
+                              unit = ((first & 0x0F) << 12) | ((second & 0x3F) << 6) | (third & 0x3F)
+                          else:
+                              raise ValueError(f"Invalid MUTF-8 byte at string {index}")
+                          units.append(unit)
+                      key = tuple(units)
+                      if len(units) != utf16_size:
+                          raise ValueError(f"DEX UTF-16 length mismatch at string {index}")
+                      if previous is not None and previous >= key:
+                          raise ValueError(f"DEX string_ids are not strictly UTF-16 sorted at index {index}")
+                      previous = key
+
               def string(self, index: int) -> str:
                   string_off = self.u32(60)
                   data_off = self.u32(string_off + index * 4)
@@ -333,13 +378,9 @@ jobs:
                   for pc in handlers:
                       struct.pack_into("<HHH", self.b, insns_off + pc * 2,
                                        0x010D, 0x0012, 0x0011)  # move-exception v1; const/4 v0,0; return-object v0
-                  # Same-length MUTF-8 string replacement. No offsets change.
-                  old = b"\x0aandroid_id\x00"
-                  new = b"\x0aremoved_id\x00"
-                  if self.b.count(old) != 1:
-                      raise ValueError(f"Expected one android_id DEX string, found {self.b.count(old)}")
-                  at = self.b.index(old)
-                  self.b[at:at + len(old)] = new
+                  # Do not edit any string_data_item in place. DEX string_ids must
+                  # remain strictly sorted by UTF-16 contents; changing android_id
+                  # to removed_id without rebuilding every dependent index corrupts DEX.
                   # DEX header signature and Adler-32 must be recalculated after edits.
                   self.b[12:32] = hashlib.sha1(self.b[32:]).digest()
                   struct.pack_into("<I", self.b, 8, zlib.adler32(self.b[12:]) & 0xFFFFFFFF)
@@ -676,7 +717,16 @@ jobs:
           done
           if [ -z "$PID" ]; then
             adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt" || true
-            echo 'V233=FAIL_APP_DID_NOT_START' | tee -a "$STATUS"
+            if grep -E 'FATAL EXCEPTION|Fatal signal|Force finishing activity|Fatal Exception' \
+              "$RELEASE/android-emulator-v233-logcat.txt" >/dev/null 2>&1; then
+              echo 'FAIL: Android recorded a fatal app-start exception:'
+              grep -A 18 -E 'FATAL EXCEPTION|Fatal signal|Force finishing activity|Fatal Exception' \
+                "$RELEASE/android-emulator-v233-logcat.txt" | tail -80 || true
+              echo 'V233=FAIL_APP_CRASHED_ON_START' | tee -a "$STATUS"
+            else
+              echo 'FAIL: Android did not create a stable SurveyQuant process after launch.'
+              echo 'V233=FAIL_APP_DID_NOT_START' | tee -a "$STATUS"
+            fi
             exit 1
           fi
           echo "Application PID: $PID"
@@ -782,7 +832,7 @@ jobs:
             echo
             echo '## What this workflow verifies'
             echo '- Uses V233 as the only HTML/CAD patch base; V232 is excluded because its Traverse marker did not match the V234 patcher.'
-            echo '- Creates a self-contained repair utility and repairs the damaged Android DEX method using the known-good V231 DEX layout.'
+            echo '- Repairs the damaged Android DEX method using the known-good V231 DEX layout without changing DEX strings; validates strict UTF-16 string_ids ordering.'
             echo '- Verifies both classes.dex and classes2.dex against the repaired V231 DEX files.'
             echo '- Runs Traverse, UI, CAD-limit and icon-observer regression tests.'
             echo '- Enables KVM hardware acceleration; launches MainActivity directly and requires 45-second process stability plus foreground activity.'
