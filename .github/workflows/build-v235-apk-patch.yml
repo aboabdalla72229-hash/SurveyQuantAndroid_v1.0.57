@@ -6,6 +6,8 @@ on:
     branches: [main]
     paths:
       - "SQ235_PATCH_APK.py"
+      - "SurveyQuant_V235_APK_PATCH_PACKAGE.zip"
+      - "SQ235_PATCH_APK.py"
       - "SQ235_REGRESSION_TEST.js"
       - ".github/workflows/build-v235-apk-patch.yml"
 
@@ -30,6 +32,26 @@ jobs:
     steps:
       - name: Checkout patch-only source
         uses: actions/checkout@v4
+
+      - name: Extract and validate the patch-only ZIP package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V235_APK_PATCH_PACKAGE.zip"
+          SOURCE="$RUNNER_TEMP/v235-source"
+          test -s "$PACKAGE" || {
+            echo "ERROR: SurveyQuant_V235_APK_PATCH_PACKAGE.zip is missing from the repository root."
+            exit 1
+          }
+          unzip -tq "$PACKAGE"
+          mkdir -p "$SOURCE"
+          unzip -q "$PACKAGE" -d "$SOURCE"
+          PATCHER="$(find "$SOURCE" -type f -name SQ235_PATCH_APK.py -print -quit)"
+          test -n "$PATCHER" || { echo 'ERROR: SQ235_PATCH_APK.py is missing inside the patch ZIP.'; exit 1; }
+          PATCH_ROOT="$(dirname "$PATCHER")"
+          test -s "$PATCH_ROOT/SQ235_REGRESSION_TEST.js"
+          echo "PATCH_ROOT=$PATCH_ROOT" >> "$GITHUB_ENV"
+          echo "PASS: patch source extracted from $(basename "$PACKAGE")."
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
@@ -93,17 +115,44 @@ jobs:
             exit 1
           }
           unzip -tq "$BASE_APK"
+          python3 -m pip install --disable-pip-version-check Pillow
           curl --fail --location --retry 3 --retry-delay 2 \
             "https://raw.githubusercontent.com/aboabdalla72229-hash/surveyquant-website/main/project-icons/TRAVERSE.png" \
-            --output "$RUNNER_TEMP/v235-build/TRAVERSE.png"
-          python3 - "$RUNNER_TEMP/v235-build/TRAVERSE.png" <<'PY'
+            --output "$RUNNER_TEMP/v235-build/TRAVERSE_SOURCE.bin"
+          python3 - "$RUNNER_TEMP/v235-build/TRAVERSE_SOURCE.bin" "$RUNNER_TEMP/v235-build/TRAVERSE.png" <<'PY'
           import sys
           from pathlib import Path
-          p = Path(sys.argv[1])
-          data = p.read_bytes()
-          if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 4096:
-              raise SystemExit("Official Traverse PNG is missing, truncated, or not a full-size PNG.")
-          print(f"PASS: official Traverse icon fetched ({len(data):,} bytes).")
+          from PIL import Image, ImageOps
+
+          source = Path(sys.argv[1])
+          output = Path(sys.argv[2])
+          if not source.is_file() or source.stat().st_size < 1024:
+              raise SystemExit("Official Traverse icon download is missing or truncated.")
+
+          # The website asset is named .png but its actual bytes are JPEG. Decode
+          # by file signature/content, then normalize to a genuine PNG for APK use.
+          try:
+              with Image.open(source) as image:
+                  source_format = image.format
+                  if source_format not in ("JPEG", "PNG"):
+                      raise SystemExit(f"Unsupported Traverse icon encoding: {source_format}")
+                  image.load()
+                  image = ImageOps.exif_transpose(image).convert("RGBA")
+                  width, height = image.size
+                  if width < 256 or height < 256:
+                      raise SystemExit(f"Traverse icon resolution too small: {width}x{height}")
+                  image.save(output, format="PNG", optimize=True)
+          except SystemExit:
+              raise
+          except Exception as exc:
+              raise SystemExit(f"Cannot decode official Traverse icon: {exc}")
+
+          with Image.open(output) as check:
+              check.verify()
+          data = output.read_bytes()
+          if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+              raise SystemExit("Normalized Traverse output is not a PNG.")
+          print(f"PASS: official Traverse icon normalized from {source_format} to PNG; {width}x{height}, {len(data):,} bytes.")
           PY
           {
             echo "BASE_APK=$BASE_APK"
@@ -116,11 +165,11 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          test -s SQ235_PATCH_APK.py
-          test -s SQ235_REGRESSION_TEST.js
-          python3 -m py_compile SQ235_PATCH_APK.py
-          node --check SQ235_REGRESSION_TEST.js
-          python3 SQ235_PATCH_APK.py \
+          test -s "$PATCH_ROOT/SQ235_PATCH_APK.py"
+          test -s "$PATCH_ROOT/SQ235_REGRESSION_TEST.js"
+          python3 -m py_compile "$PATCH_ROOT/SQ235_PATCH_APK.py"
+          node --check "$PATCH_ROOT/SQ235_REGRESSION_TEST.js"
+          python3 "$PATCH_ROOT/SQ235_PATCH_APK.py" \
             --input-apk "$BASE_APK" \
             --traverse-icon "$BUILD_DIR/TRAVERSE.png" \
             --output-apk "$BUILD_DIR/SurveyQuant_v1.0.235_UNSIGNED.apk" \
@@ -134,7 +183,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           export AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
-          node SQ235_REGRESSION_TEST.js "$BUILD_DIR/SurveyQuant_v1.0.235_UNSIGNED.apk"
+          node "$PATCH_ROOT/SQ235_REGRESSION_TEST.js" "$BUILD_DIR/SurveyQuant_v1.0.235_UNSIGNED.apk"
           "$AAPT" dump badging "$BUILD_DIR/SurveyQuant_v1.0.235_UNSIGNED.apk" > "$BUILD_DIR/v235-badging.txt"
           "$AAPT" dump badging "$BASE_APK" > "$BUILD_DIR/v234-badging.txt"
           grep -Eq "versionCode='235'.*versionName='1\\.0\\.235'" "$BUILD_DIR/v235-badging.txt"
@@ -337,7 +386,6 @@ jobs:
           retention-days: 30
 
       - name: Final release acceptance gate
-        if: always()
         shell: bash
         run: |
           set -Eeuo pipefail
