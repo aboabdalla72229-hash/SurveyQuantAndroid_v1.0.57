@@ -1,4 +1,3 @@
-
 name: Build SurveyQuant v1.0.234 Dual-Base Stability Candidates
 
 on:
@@ -20,7 +19,7 @@ concurrency:
 jobs:
   build-and-test-v234:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
 
     env:
       SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
@@ -435,6 +434,8 @@ jobs:
         id: emulator
         uses: reactivecircus/android-emulator-runner@v2
         continue-on-error: true
+        env:
+          ANDROID_I_WANT_MY_TCG: "yes"
         with:
           api-level: 34
           target: google_apis
@@ -443,9 +444,9 @@ jobs:
           cores: 2
           ram-size: 4096M
           heap-size: 512M
-          emulator-boot-timeout: 900
+          emulator-boot-timeout: 1200
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
 
           script: |
             set -Eeuo pipefail
@@ -456,9 +457,36 @@ jobs:
             mkdir -p "$RELEASE"
             : > "$STATUS"
 
+            echo "===== ANDROID DEVICES ====="
+            adb devices -l
+
+            adb wait-for-device
+
+            BOOTED=0
+
+            for i in $(seq 1 120); do
+              STATE="$(adb shell getprop sys.boot_completed 2>/dev/null |
+                tr -d '\r\n' || true)"
+
+              if [ "$STATE" = "1" ]; then
+                BOOTED=1
+                break
+              fi
+
+              sleep 5
+            done
+
+            if [ "$BOOTED" -ne 1 ]; then
+              adb devices -l || true
+              echo "FAIL: Android system did not finish booting."
+              exit 1
+            fi
+
+            echo "PASS: Android emulator boot completed."
+            adb shell input keyevent 82 || true
+
             test_candidate() {
               LABEL="$1"
-
               APK="$RELEASE/SurveyQuant_v1.0.234_FROM_V${LABEL}_FREE_ANDROID.apk"
 
               if [ ! -s "$APK" ]; then
@@ -475,6 +503,9 @@ jobs:
 
               test -n "$PACKAGE"
 
+              echo "===== TEST V${LABEL} ====="
+              echo "Package: $PACKAGE"
+
               if bash -Eeuo pipefail -c '
                 set -Eeuo pipefail
 
@@ -484,27 +515,32 @@ jobs:
                 LABEL="$4"
 
                 adb uninstall "$PACKAGE" >/dev/null 2>&1 || true
+
                 adb install "$APK"
+
                 adb logcat -c
+
                 adb shell monkey -p "$PACKAGE" 1
 
                 PID=""
 
-                for i in $(seq 1 60); do
+                for i in $(seq 1 90); do
                   PID="$(adb shell pidof "$PACKAGE" 2>/dev/null |
                     tr -d "\r\n" || true)"
 
                   [ -n "$PID" ] && break
-                  sleep 1
+                  sleep 2
                 done
 
                 if [ -z "$PID" ]; then
                   adb logcat -d -v time \
                     > "$RELEASE/android-emulator-v${LABEL}-logcat.txt" || true
 
-                  echo "Application failed to start."
+                  echo "FAIL: Application did not start."
                   exit 1
                 fi
+
+                echo "Application PID: $PID"
 
                 for i in $(seq 1 30); do
                   PID="$(adb shell pidof "$PACKAGE" 2>/dev/null |
@@ -514,7 +550,7 @@ jobs:
                     adb logcat -d -v time \
                       > "$RELEASE/android-emulator-v${LABEL}-logcat.txt" || true
 
-                    echo "Application exited during stability check."
+                    echo "FAIL: Application exited during stability test."
                     exit 1
                   fi
 
@@ -527,18 +563,23 @@ jobs:
                 adb logcat -d -v time \
                   > "$RELEASE/android-emulator-v${LABEL}-logcat.txt"
 
-                grep -E "mResumedActivity|topResumedActivity" \
+                if ! grep -E "mResumedActivity|topResumedActivity" \
                   "$RELEASE/android-emulator-v${LABEL}-activities.txt" |
-                  grep -F "$PACKAGE" >/dev/null
+                  grep -F "$PACKAGE" >/dev/null; then
 
-                if grep -A12 -B2 "FATAL EXCEPTION" \
-                  "$RELEASE/android-emulator-v${LABEL}-logcat.txt" |
-                  grep -Fq "$PACKAGE"; then
-
-                  echo "Fatal exception detected."
+                  echo "FAIL: Application is not the resumed activity."
                   exit 1
                 fi
 
+                if grep -E "FATAL EXCEPTION|Fatal signal|has died" \
+                  "$RELEASE/android-emulator-v${LABEL}-logcat.txt" |
+                  grep -F "$PACKAGE" >/dev/null; then
+
+                  echo "FAIL: Application crash detected."
+                  exit 1
+                fi
+
+                echo "PASS: Installed, launched and remained alive."
               ' _ "$PACKAGE" "$APK" "$RELEASE" "$LABEL"; then
 
                 echo "V${LABEL}=PASS" >> "$STATUS"
@@ -550,6 +591,7 @@ jobs:
             test_candidate 233
             test_candidate 232
 
+            echo "===== EMULATOR TEST RESULTS ====="
             cat "$STATUS"
 
       - name: Record emulator infrastructure status
