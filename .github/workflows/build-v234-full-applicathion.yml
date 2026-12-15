@@ -692,6 +692,8 @@ jobs:
           mkdir -p "$RELEASE"
           : > "$STATUS"
           exec > >(tee "$RELEASE/emulator-console.txt") 2>&1
+          # Preserve the real failure reason even when set -e aborts an adb command.
+          trap 'rc=$?; if [ "$rc" -ne 0 ] && ! grep -q "^V233=" "$STATUS" 2>/dev/null; then printf "V233=FAIL_EMULATOR_SCRIPT_EXITED_%s\n" "$rc" > "$STATUS"; fi' EXIT
 
           if ! grep -qx 'V233=PASS' "$BUILD_STATUS"; then
             echo 'V233=SKIPPED_BUILD_NOT_PASSED' | tee -a "$STATUS"
@@ -715,6 +717,44 @@ jobs:
             exit 1
           fi
           adb shell input keyevent 82 || true
+
+          # Read the native ABIs actually packaged in this APK, then verify that
+          # the Android 15 x86_64 image exposes Google's ARM native bridge.
+          APK_ABIS="$(python3 - "$APK" <<'PYABI'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "r") as z:
+              if z.testzip():
+                  raise SystemExit("APK ZIP integrity check failed before ABI preflight")
+              abis = sorted({name.split("/")[1] for name in z.namelist()
+                             if name.startswith("lib/") and name.endswith(".so") and len(name.split("/")) >= 3})
+          if not abis:
+              raise SystemExit("APK contains no native shared libraries; expected ABI inspection data")
+          print(",".join(abis))
+          PYABI
+          )"
+          DEVICE_ABIS="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r\n')"
+          DEVICE_ABIS64="$(adb shell getprop ro.product.cpu.abilist64 | tr -d '\r\n')"
+          NATIVE_BRIDGE="$(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r\n')"
+          {
+            echo "APK native ABIs: $APK_ABIS"
+            echo "Emulator ABIs: $DEVICE_ABIS"
+            echo "Emulator 64-bit ABIs: $DEVICE_ABIS64"
+            echo "Emulator native bridge: ${NATIVE_BRIDGE:-<empty>}"
+          } | tee "$RELEASE/android-emulator-native-abi.txt"
+
+          if [[ ",$APK_ABIS," == *,arm64-v8a,* ]]; then
+            if [[ ",$DEVICE_ABIS,$DEVICE_ABIS64," != *,arm64-v8a,* ]] || [[ -z "$NATIVE_BRIDGE" || "$NATIVE_BRIDGE" == "0" ]]; then
+              echo 'FAIL: APK requires ARM64 native libraries, but this emulator does not expose an active ARM64 native bridge.'
+              echo 'V233=FAIL_EMULATOR_ARM64_TRANSLATION_UNAVAILABLE' | tee -a "$STATUS"
+              exit 1
+            fi
+          fi
+
+          if [[ ",$APK_ABIS," == *,armeabi-v7a,* ]] && [[ ",$DEVICE_ABIS,$DEVICE_ABIS64," != *,armeabi-v7a,* ]] && [[ "$NATIVE_BRIDGE" == "0" || -z "$NATIVE_BRIDGE" ]]; then
+            echo 'FAIL: APK includes 32-bit ARM native libraries but emulator has no ARM native bridge.'
+            echo 'V233=FAIL_EMULATOR_ARM_TRANSLATION_UNAVAILABLE' | tee -a "$STATUS"
+            exit 1
+          fi
 
           BADGING="$("$AAPT" dump badging "$APK")"
           PACKAGE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1)"
@@ -741,7 +781,58 @@ jobs:
           echo "Launching explicit component: $COMPONENT"
 
           adb uninstall "$PACKAGE" >/dev/null 2>&1 || true
-          adb install "$APK"
+          if ! adb install "$APK" > "$RELEASE/android-emulator-install.txt" 2>&1; then
+            cat "$RELEASE/android-emulator-install.txt" || true
+            if grep -Fq 'INSTALL_FAILED_NO_MATCHING_ABIS' "$RELEASE/android-emulator-install.txt"; then
+              echo 'FAIL: APK native ABIs do not match the emulator ABI/native-bridge configuration.'
+              echo 'V233=FAIL_INSTALL_ABI_MISMATCH' | tee -a "$STATUS"
+            else
+              echo 'FAIL: Android package installation failed for a reason other than ABI mismatch.'
+              echo 'V233=FAIL_APP_INSTALL' | tee -a "$STATUS"
+            fi
+            exit 1
+          fi
+          cat "$RELEASE/android-emulator-install.txt"
+          adb shell dumpsys package "$PACKAGE" > "$RELEASE/android-emulator-package-info.txt"
+          if ! grep -Eq 'primaryCpuAbi=(arm64-v8a|armeabi-v7a)' "$RELEASE/android-emulator-package-info.txt"; then
+            echo 'FAIL: installed package did not select one of the ARM ABIs shipped in the APK.'
+            grep -E 'primaryCpuAbi|secondaryCpuAbi|nativeLibraryDir' "$RELEASE/android-emulator-package-info.txt" || true
+            echo 'V233=FAIL_INSTALLED_ABI_NOT_ARM' | tee -a "$STATUS"
+            exit 1
+          fi
+          grep -E 'primaryCpuAbi|secondaryCpuAbi|nativeLibraryDir' "$RELEASE/android-emulator-package-info.txt" | tee -a "$RELEASE/android-emulator-native-abi.txt"
+
+          # A fresh package install can trigger a first-run Google Play services
+          # Chimera/module scan. Let that restart finish before MainActivity binds
+          # to the remote FontsProvider; otherwise Android may kill the client app
+          # when the provider process is replaced.
+          GMS_LAST_PID=''
+          GMS_STABLE_CHECKS=0
+          GMS_SEEN=0
+          GMS_MISSING_CHECKS=0
+          for i in $(seq 1 75); do
+            GMS_CURRENT_PID="$(adb shell pidof com.google.android.gms.persistent 2>/dev/null | tr -d '\r\n' || true)"
+            if [ -n "$GMS_CURRENT_PID" ]; then
+              GMS_SEEN=1
+              GMS_MISSING_CHECKS=0
+              if [ "$GMS_CURRENT_PID" = "$GMS_LAST_PID" ]; then
+                GMS_STABLE_CHECKS=$((GMS_STABLE_CHECKS + 1))
+              else
+                GMS_STABLE_CHECKS=0
+              fi
+              GMS_LAST_PID="$GMS_CURRENT_PID"
+              if [ "$GMS_STABLE_CHECKS" -ge 20 ]; then break; fi
+            else
+              GMS_MISSING_CHECKS=$((GMS_MISSING_CHECKS + 1))
+              if [ "$GMS_SEEN" -eq 0 ] && [ "$GMS_MISSING_CHECKS" -ge 10 ]; then break; fi
+            fi
+            sleep 2
+          done
+          echo "Google Play services persistent PID after warm-up: ${GMS_LAST_PID:-not-running}; stable checks=$GMS_STABLE_CHECKS" | tee "$RELEASE/android-emulator-gms-warmup.txt"
+          if [ "$GMS_SEEN" -eq 1 ] && [ "$GMS_STABLE_CHECKS" -lt 20 ]; then
+            echo 'WARNING: Google Play services did not remain stable for the full 40-second observation window.' | tee -a "$RELEASE/android-emulator-gms-warmup.txt"
+          fi
+          adb logcat -d -v time > "$RELEASE/android-emulator-prelaunch-logcat.txt" || true
           adb logcat -c
           if ! timeout 60s adb shell am start -W -n "$COMPONENT" > "$RELEASE/android-emulator-v233-launch.txt" 2>&1; then
             cat "$RELEASE/android-emulator-v233-launch.txt" || true
@@ -783,8 +874,13 @@ jobs:
             CURRENT_PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r\n' || true)"
             if [ -z "$CURRENT_PID" ]; then
               adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt" || true
-              echo "FAIL: app process exited at second $i."
-              echo 'V233=FAIL_APP_EXITED' | tee -a "$STATUS"
+              if grep -Fq 'depends on provider com.google.android.gms/.fonts.provider.FontsProvider in dying proc' "$RELEASE/android-emulator-v233-logcat.txt"; then
+                echo 'FAIL: Google Play services FontsProvider died and Android killed SurveyQuant as its client.'
+                echo 'V233=FAIL_GMS_FONTS_PROVIDER_DIED' | tee -a "$STATUS"
+              else
+                echo "FAIL: app process exited at second $i."
+                echo 'V233=FAIL_APP_EXITED' | tee -a "$STATUS"
+              fi
               exit 1
             fi
             sleep 1
@@ -845,10 +941,10 @@ jobs:
         env:
           SURVEYQUANT_RELEASE_DIR: ${{ runner.temp }}/v234-release
         with:
-          api-level: 34
-          # AOSP image avoids the Google Play Services FontsProvider dependency
-          # that killed this app process during the previous emulator run.
-          target: default
+          # Android 15 API 35 x86_64 Google APIs image includes ARM native
+          # translation support for APKs that ship arm64-v8a/armeabi-v7a only.
+          api-level: 35
+          target: google_apis
           arch: x86_64
           profile: pixel_5
           cores: 2
@@ -868,7 +964,11 @@ jobs:
           RELEASE="$RUNNER_TEMP/v234-release"
           mkdir -p "$RELEASE"
           if [ ! -s "$RELEASE/emulator-status.txt" ]; then
-            echo 'V233=NOT_RUN_INFRASTRUCTURE' > "$RELEASE/emulator-status.txt"
+            if [ "${{ steps.emulator.outcome }}" = "failure" ]; then
+              echo 'V233=FAIL_EMULATOR_LAUNCH_OR_SETUP' > "$RELEASE/emulator-status.txt"
+            else
+              echo 'V233=NOT_RUN_EMULATOR' > "$RELEASE/emulator-status.txt"
+            fi
           fi
 
       - name: Create report and checksums
@@ -892,6 +992,8 @@ jobs:
             echo '- Repairs the damaged Android DEX method using the known-good V231 DEX layout without changing DEX strings; validates strict UTF-16 string_ids ordering.'
             echo '- Verifies both classes.dex and classes2.dex against the repaired V231 DEX files.'
             echo '- Runs Traverse, UI, CAD-limit and icon-observer regression tests.'
+            echo '- Uses Android 15 API 35 x86_64 Google APIs with ARM native-bridge preflight; records APK/device ABIs and validates installed primaryCpuAbi.'
+            echo '- Waits for the first-run Google Play services module scan to settle after package installation before starting MainActivity; retains prelaunch logs and classifies FontsProvider termination.'
             echo '- Enables KVM hardware acceleration; launches MainActivity directly and requires 45-second process stability plus foreground activity.'
             echo '- Does not publish a GitHub Release or update the website.'
             echo '- Real-device tests and representative real DWG/DXF files are still required.'
@@ -918,6 +1020,11 @@ jobs:
             ${{ runner.temp }}/v234-release/android-emulator-v233-logcat.txt
             ${{ runner.temp }}/v234-release/android-emulator-v233-app-logcat.txt
             ${{ runner.temp }}/v234-release/android-emulator-v233-activities.txt
+            ${{ runner.temp }}/v234-release/android-emulator-native-abi.txt
+            ${{ runner.temp }}/v234-release/android-emulator-install.txt
+            ${{ runner.temp }}/v234-release/android-emulator-package-info.txt
+            ${{ runner.temp }}/v234-release/android-emulator-gms-warmup.txt
+            ${{ runner.temp }}/v234-release/android-emulator-prelaunch-logcat.txt
           if-no-files-found: warn
           retention-days: 30
 
