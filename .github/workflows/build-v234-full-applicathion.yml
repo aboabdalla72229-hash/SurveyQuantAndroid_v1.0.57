@@ -255,7 +255,7 @@ jobs:
                       if previous is not None and previous >= key:
                           raise ValueError(f"DEX string_ids are not strictly UTF-16 sorted at index {index}")
                       previous = key
-
+          
               def string(self, index: int) -> str:
                   string_off = self.u32(60)
                   data_off = self.u32(string_off + index * 4)
@@ -509,6 +509,52 @@ jobs:
 
           test -s "$OUTPUT"
 
+          # Guard an optional image-side renderer call that is absent in this V233 HTML.
+          # Without the guard, WebView reports: renderImageSideRows is not defined.
+          python3 - "$OUTPUT" <<'PYWEBVIEW'
+          import os, re, sys, tempfile, zipfile
+          from pathlib import Path
+
+          apk = Path(sys.argv[1])
+          with zipfile.ZipFile(apk, "r") as src:
+              bad = src.testzip()
+              if bad:
+                  raise SystemExit(f"APK ZIP integrity error before WebView patch: {bad}")
+              if "assets/index.html" not in src.namelist():
+                  raise SystemExit("APK is missing assets/index.html")
+
+              html = src.read("assets/index.html").decode("utf-8")
+              call = re.compile(r"(?<![\w$.])renderImageSideRows\s*\(\s*\)\s*;")
+              guarded = "if (typeof renderImageSideRows === 'function') { renderImageSideRows(); }"
+              patched, count = call.subn(guarded, html)
+              if count != 1:
+                  raise SystemExit(f"Expected one renderImageSideRows() call, found {count}")
+
+              fd, temp_name = tempfile.mkstemp(prefix="sq234-webview-", suffix=".apk", dir=str(apk.parent))
+              os.close(fd)
+              try:
+                  with zipfile.ZipFile(temp_name, "w", allowZip64=True) as dst:
+                      dst.comment = src.comment
+                      for info in src.infolist():
+                          data = patched.encode("utf-8") if info.filename == "assets/index.html" else src.read(info.filename)
+                          dst.writestr(info, data)
+
+                  with zipfile.ZipFile(temp_name, "r") as check:
+                      bad = check.testzip()
+                      if bad:
+                          raise SystemExit(f"APK ZIP integrity error after WebView patch: {bad}")
+                      check_html = check.read("assets/index.html").decode("utf-8")
+                      if guarded not in check_html:
+                          raise SystemExit("WebView renderer guard missing after APK rewrite")
+
+                  os.replace(temp_name, apk)
+              finally:
+                  if os.path.exists(temp_name):
+                      os.unlink(temp_name)
+
+          print("PASS: optional renderImageSideRows call guarded; APK ZIP integrity verified.")
+          PYWEBVIEW
+
           # Critical repair: the V232/V233 native DEX had a damaged
           # getDeviceId code_item. Restore its valid structure from V231.
           python3 "$BUILD/SQ234_REPAIR_DEX.py" \
@@ -525,6 +571,8 @@ jobs:
   
           html = Path(sys.argv[1]).read_text(encoding="utf-8")
           out = Path(sys.argv[2])
+          if "if (typeof renderImageSideRows === 'function') { renderImageSideRows(); }" not in html:
+              raise SystemExit("Missing WebView renderImageSideRows startup guard")
           required = [
               ("sq232-traverse-project", "traverse.js"),
               ("sq176-cad-engine", "sq234-cad-engine.js"),
@@ -746,6 +794,13 @@ jobs:
           adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt"
           adb logcat --pid="$PID" -d -v time > "$RELEASE/android-emulator-v233-app-logcat.txt" || true
 
+          if grep -F "Uncaught ReferenceError: renderImageSideRows is not defined" \
+            "$RELEASE/android-emulator-v233-logcat.txt" >/dev/null 2>&1; then
+            echo 'FAIL: WebView still reports renderImageSideRows as undefined.'
+            echo 'V233=FAIL_WEBVIEW_REFERENCE_ERROR' | tee -a "$STATUS"
+            exit 1
+          fi
+
           if grep -E 'FATAL EXCEPTION|Fatal signal|Force finishing activity|Fatal Exception' \
             "$RELEASE/android-emulator-v233-app-logcat.txt" >/dev/null 2>&1; then
             echo 'FAIL: fatal Android exception or native signal detected.'
@@ -791,7 +846,9 @@ jobs:
           SURVEYQUANT_RELEASE_DIR: ${{ runner.temp }}/v234-release
         with:
           api-level: 34
-          target: google_apis
+          # AOSP image avoids the Google Play Services FontsProvider dependency
+          # that killed this app process during the previous emulator run.
+          target: default
           arch: x86_64
           profile: pixel_5
           cores: 2
