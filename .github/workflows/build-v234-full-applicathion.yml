@@ -1,5 +1,4 @@
-
-name: Build SurveyQuant v1.0.234 Dual-Base Stability Candidates
+name: Build SurveyQuant v1.0.234 - V233 Base + DEX Repair + Emulator Gate
 
 on:
   workflow_dispatch:
@@ -14,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: surveyquant-v234-stability-candidate
+  group: surveyquant-v234-stable-candidate
   cancel-in-progress: false
 
 jobs:
@@ -50,32 +49,25 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           test -d "$SDK_ROOT"
-
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" \
-            -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
-
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
           test -x "$SDKMANAGER"
-
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
-
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/35.0.0"
+          } >> "$GITHUB_PATH"
           set +e
-          yes 2>/dev/null | "$SDKMANAGER" \
-            --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
           LICENSE_STATUS=${PIPESTATUS[1]}
           set -e
-
           test "$LICENSE_STATUS" -eq 0
-
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Download V233 full application artifact
         uses: actions/download-artifact@v4
@@ -86,37 +78,33 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/v233-base
 
-      - name: Download V232 full application artifact
+      - name: Download known-good V231 Android DEX base
         uses: actions/download-artifact@v4
         with:
-          name: SurveyQuant-v1.0.232-FULL-APPLICATION
+          name: SurveyQuant-v1.0.231-WEBVIEW-ICON-OBSERVER-FIX
           repository: ${{ github.repository }}
-          run-id: 49287285529
+          run-id: 49217707738
           github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/v232-base
+          path: ${{ runner.temp }}/v231-stable
 
-      - name: Extract V234 package and validate base APKs
+      - name: Extract V234 package and validate inputs
         shell: bash
         run: |
           set -Eeuo pipefail
-
           KIT_ROOT="$GITHUB_WORKSPACE/V234_BUILD_PACKAGE"
           BUILD="$RUNNER_TEMP/v234-build"
           RELEASE="$RUNNER_TEMP/v234-release"
-
           mkdir -p "$KIT_ROOT" "$BUILD" "$RELEASE"
 
           test -s V234_FULL_APPLICATION_BUILD_PACKAGE.zip
+          unzip -tq V234_FULL_APPLICATION_BUILD_PACKAGE.zip
           unzip -q V234_FULL_APPLICATION_BUILD_PACKAGE.zip -d "$KIT_ROOT"
 
-          PATCH="$(find "$KIT_ROOT" -type f \
-            -name SQ234_PATCH_APK.py -print -quit)"
-
+          PATCH="$(find "$KIT_ROOT" -type f -name SQ234_PATCH_APK.py -print -quit)"
           test -n "$PATCH" || {
-            echo "SQ234_PATCH_APK.py not found"
+            echo "ERROR: SQ234_PATCH_APK.py not found in V234 package."
             exit 1
           }
-
           KIT="$(dirname "$PATCH")"
 
           for f in \
@@ -127,68 +115,323 @@ jobs:
             SQ234_ICON_OBSERVER_REGRESSION_TEST.js
           do
             test -s "$KIT/$f" || {
-              echo "Missing V234 package file: $f"
+              echo "ERROR: Missing V234 package file: $f"
               exit 1
             }
           done
 
-          BASE_233="$(find "$RUNNER_TEMP/v233-base" -type f \
-            -name 'SurveyQuant_v1.0.233_FREE_ANDROID.apk' -print -quit)"
-
-          BASE_232="$(find "$RUNNER_TEMP/v232-base" -type f \
-            -name 'SurveyQuant_v1.0.232_FREE_ANDROID.apk' -print -quit)"
-
+          BASE_233="$(find "$RUNNER_TEMP/v233-base" -type f -name 'SurveyQuant_v1.0.233_FREE_ANDROID.apk' -print -quit)"
+          BASE_231="$(find "$RUNNER_TEMP/v231-stable" -type f -name 'SurveyQuant_v1.0.231_FREE_ANDROID.apk' -print -quit)"
           test -s "$BASE_233" || {
-            echo "V233 APK not found"
+            echo "ERROR: V233 full APK missing."
+            find "$RUNNER_TEMP/v233-base" -maxdepth 3 -type f -print
             exit 1
           }
-
-          test -s "$BASE_232" || {
-            echo "V232 APK not found"
+          test -s "$BASE_231" || {
+            echo "ERROR: Known-good V231 APK missing."
+            find "$RUNNER_TEMP/v231-stable" -maxdepth 3 -type f -print
             exit 1
           }
-
-          unzip -tq "$BASE_233"
-          unzip -tq "$BASE_232"
 
           AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
-
           BADGING_233="$("$AAPT" dump badging "$BASE_233")"
-          BADGING_232="$("$AAPT" dump badging "$BASE_232")"
-
-          printf '%s\n' "$BADGING_233" | grep -Eq \
-            "versionCode='233'.*versionName='1\\.0\\.233'"
-
-          printf '%s\n' "$BADGING_232" | grep -Eq \
-            "versionCode='232'.*versionName='1\\.0\\.232'"
-
-          PACKAGE_233="$(printf '%s\n' "$BADGING_233" |
-            sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
-
-          PACKAGE_232="$(printf '%s\n' "$BADGING_232" |
-            sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
-
+          BADGING_231="$("$AAPT" dump badging "$BASE_231")"
+          printf '%s\n' "$BADGING_233" | grep -Eq "versionCode='233'.*versionName='1\\.0\\.233'"
+          printf '%s\n' "$BADGING_231" | grep -Eq "versionCode='231'.*versionName='1\\.0\\.231'"
+          PACKAGE_233="$(printf '%s\n' "$BADGING_233" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1)"
+          PACKAGE_231="$(printf '%s\n' "$BADGING_231" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1)"
           test -n "$PACKAGE_233"
-          test "$PACKAGE_233" = "$PACKAGE_232"
+          test "$PACKAGE_233" = "$PACKAGE_231"
 
           echo "KIT=$KIT" >> "$GITHUB_ENV"
           echo "BUILD=$BUILD" >> "$GITHUB_ENV"
           echo "RELEASE=$RELEASE" >> "$GITHUB_ENV"
           echo "BASE_233=$BASE_233" >> "$GITHUB_ENV"
-          echo "BASE_232=$BASE_232" >> "$GITHUB_ENV"
+          echo "BASE_231=$BASE_231" >> "$GITHUB_ENV"
           echo "PACKAGE_ID=$PACKAGE_233" >> "$GITHUB_ENV"
 
-          echo "V233 SHA256:"
-          sha256sum "$BASE_233"
+          echo "PASS: V233 application and V231 stable DEX base verified."
+          echo "V233 SHA256:"; sha256sum "$BASE_233"
+          echo "V231 SHA256:"; sha256sum "$BASE_231"
 
-          echo "V232 SHA256:"
-          sha256sum "$BASE_232"
+      - name: Create self-contained DEX repair utility
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/v234-build"
+          cat > "$RUNNER_TEMP/v234-build/SQ234_REPAIR_DEX.py" <<'PYREPAIR'
+          #!/usr/bin/env python3
+          """Repair the V232 DEX method stub without corrupting DEX code-item boundaries.
+          
+          Uses the known-good V231 classes.dex layout, replaces only the device-ID method
+          body and an equal-length string literal, and preserves the original try/catch
+          records and code-item size.
+          """
+          from __future__ import annotations
+          import argparse
+          import hashlib
+          import struct
+          import tempfile
+          import zipfile
+          import zlib
+          from pathlib import Path
+          
+          TARGET_CLASS = "Lcom/surveyquant/app/MainActivity$AndroidBridge;"
+          TARGET_METHOD = "getDeviceId"
+          
+          class Dex:
+              def __init__(self, data: bytes):
+                  self.b = bytearray(data)
+                  if self.b[:4] != b"dex\n":
+                      raise ValueError("Invalid DEX magic")
+                  if len(self.b) < 112:
+                      raise ValueError("DEX is too short")
+                  if struct.unpack_from("<I", self.b, 32)[0] != len(self.b):
+                      raise ValueError("DEX file_size does not match actual length")
+                  if struct.unpack_from("<I", self.b, 36)[0] != 112:
+                      raise ValueError("Unsupported DEX header size")
+                  if struct.unpack_from("<I", self.b, 40)[0] != 0x12345678:
+                      raise ValueError("Unsupported DEX endian tag")
+          
+              def u16(self, off: int) -> int:
+                  return struct.unpack_from("<H", self.b, off)[0]
+          
+              def u32(self, off: int) -> int:
+                  return struct.unpack_from("<I", self.b, off)[0]
+          
+              def uleb(self, off: int) -> tuple[int, int]:
+                  value = shift = 0
+                  while True:
+                      byte = self.b[off]
+                      off += 1
+                      value |= (byte & 0x7F) << shift
+                      if byte < 0x80:
+                          return value, off
+                      shift += 7
+                      if shift > 35:
+                          raise ValueError("Invalid ULEB128")
+          
+              def string(self, index: int) -> str:
+                  string_off = self.u32(60)
+                  data_off = self.u32(string_off + index * 4)
+                  _, pos = self.uleb(data_off)
+                  end = self.b.index(0, pos)
+                  return bytes(self.b[pos:end]).decode("utf-8", errors="replace")
+          
+              def type_desc(self, index: int) -> str:
+                  type_off = self.u32(68)
+                  return self.string(self.u32(type_off + index * 4))
+          
+              def method_info(self, index: int) -> tuple[str, str, int]:
+                  method_off = self.u32(92)
+                  off = method_off + index * 8
+                  class_idx, proto_idx = struct.unpack_from("<HH", self.b, off)
+                  name_idx = self.u32(off + 4)
+                  return self.type_desc(class_idx), self.string(name_idx), proto_idx
+          
+              def find_target_code(self) -> int:
+                  class_count = self.u32(96)
+                  class_off = self.u32(100)
+                  found = []
+                  for ci in range(class_count):
+                      off = class_off + ci * 32
+                      class_idx = self.u32(off)
+                      class_data_off = self.u32(off + 24)
+                      if not class_data_off:
+                          continue
+                      pos = class_data_off
+                      static_fields, pos = self.uleb(pos)
+                      instance_fields, pos = self.uleb(pos)
+                      direct_methods, pos = self.uleb(pos)
+                      virtual_methods, pos = self.uleb(pos)
+                      for _ in range(static_fields + instance_fields):
+                          _, pos = self.uleb(pos)
+                          _, pos = self.uleb(pos)
+                      for count in (direct_methods, virtual_methods):
+                          method_idx = 0
+                          for _ in range(count):
+                              delta, pos = self.uleb(pos)
+                              method_idx += delta
+                              _, pos = self.uleb(pos)  # access_flags
+                              code_off, pos = self.uleb(pos)
+                              if not code_off:
+                                  continue
+                              cls, name, _ = self.method_info(method_idx)
+                              if cls == TARGET_CLASS and name == TARGET_METHOD:
+                                  found.append(code_off)
+                  if len(found) != 1:
+                      raise ValueError(f"Expected one {TARGET_CLASS}->{TARGET_METHOD}, found {len(found)}")
+                  return found[0]
+          
+              def handler_addresses(self, code_off: int, tries_size: int, insns_size: int) -> list[int]:
+                  if tries_size <= 0:
+                      return []
+                  insns_off = code_off + 16
+                  after_insns = insns_off + insns_size * 2
+                  tries_off = (after_insns + 3) & ~3
+                  handlers_off = tries_off + tries_size * 8
+                  handler_count, pos = self.uleb(handlers_off)
+                  if handler_count <= 0:
+                      raise ValueError("Try block has no catch handlers")
+                  handlers = {}
+                  for _ in range(handler_count):
+                      start = pos
+                      size, pos = self.sleb(pos)
+                      typed_count = abs(size)
+                      targets = []
+                      for _ in range(typed_count):
+                          _, pos = self.uleb(pos)  # type_idx
+                          addr, pos = self.uleb(pos)
+                          targets.append(addr)
+                      if size <= 0:
+                          addr, pos = self.uleb(pos)
+                          targets.append(addr)
+                      handlers[start - handlers_off] = targets
+                  result = []
+                  for i in range(tries_size):
+                      try_item = tries_off + i * 8
+                      handler_off = self.u16(try_item + 6)
+                      if handler_off not in handlers:
+                          raise ValueError(f"Try item refers to unknown handler offset {handler_off}")
+                      result.extend(handlers[handler_off])
+                  return sorted(set(result))
+          
+              def sleb(self, off: int) -> tuple[int, int]:
+                  value = 0
+                  shift = 0
+                  while True:
+                      byte = self.b[off]
+                      off += 1
+                      value |= (byte & 0x7F) << shift
+                      shift += 7
+                      if byte < 0x80:
+                          if shift < 32 and (byte & 0x40):
+                              value |= -(1 << shift)
+                          return value, off
+                      if shift > 35:
+                          raise ValueError("Invalid SLEB128")
+          
+              def repair(self) -> bytes:
+                  code_off = self.find_target_code()
+                  regs, ins, outs, tries, debug, insns = struct.unpack_from("<HHHHII", self.b, code_off)
+                  if (regs, ins, outs, tries, insns) != (4, 1, 2, 1, 60):
+                      raise ValueError(
+                          "Unexpected getDeviceId code-item layout: "
+                          f"registers={regs}, ins={ins}, outs={outs}, tries={tries}, insns={insns}"
+                      )
+                  handlers = self.handler_addresses(code_off, tries, insns)
+                  if not handlers or any(pc < 0 or pc + 2 >= insns for pc in handlers):
+                      raise ValueError(f"Unexpected exception-handler target(s): {handlers}")
+                  # Keep the complete original code-item header, try_item, and catch handler
+                  # data. Only replace the instruction array. This prevents the orphaned
+                  # try/catch bytes that the old patcher left after setting tries_size=0.
+                  insns_off = code_off + 16
+                  struct.pack_into("<" + "H" * insns, self.b, insns_off, *([0] * insns))
+                  # getDeviceId(): return null
+                  struct.pack_into("<HH", self.b, insns_off, 0x0012, 0x0011)  # const/4 v0,0; return-object v0
+                  # Every catch handler must begin with move-exception. Then return null.
+                  for pc in handlers:
+                      struct.pack_into("<HHH", self.b, insns_off + pc * 2,
+                                       0x010D, 0x0012, 0x0011)  # move-exception v1; const/4 v0,0; return-object v0
+                  # Same-length MUTF-8 string replacement. No offsets change.
+                  old = b"\x0aandroid_id\x00"
+                  new = b"\x0aremoved_id\x00"
+                  if self.b.count(old) != 1:
+                      raise ValueError(f"Expected one android_id DEX string, found {self.b.count(old)}")
+                  at = self.b.index(old)
+                  self.b[at:at + len(old)] = new
+                  # DEX header signature and Adler-32 must be recalculated after edits.
+                  self.b[12:32] = hashlib.sha1(self.b[32:]).digest()
+                  struct.pack_into("<I", self.b, 8, zlib.adler32(self.b[12:]) & 0xFFFFFFFF)
+                  # Re-open the patched bytes and validate the exact target code metadata.
+                  check = Dex(bytes(self.b))
+                  new_off = check.find_target_code()
+                  r2, i2, o2, t2, d2, n2 = struct.unpack_from("<HHHHII", check.b, new_off)
+                  if (r2, i2, o2, t2, n2) != (4, 1, 2, 1, 60):
+                      raise ValueError("Repaired getDeviceId code-item structure changed unexpectedly")
+                  expected_sig = hashlib.sha1(check.b[32:]).digest()
+                  if check.b[12:32] != expected_sig:
+                      raise ValueError("DEX SHA-1 signature validation failed")
+                  expected_sum = zlib.adler32(check.b[12:]) & 0xFFFFFFFF
+                  if check.u32(8) != expected_sum:
+                      raise ValueError("DEX Adler-32 checksum validation failed")
+                  return bytes(self.b)
+          
+          
+          def replace_apk_dex(stable_apk: Path, candidate_apk: Path) -> None:
+              with zipfile.ZipFile(stable_apk, "r") as base:
+                  if base.testzip():
+                      raise ValueError("Known-good V231 base APK has ZIP CRC errors")
+                  stable_dex = base.read("classes.dex")
+                  stable_classes2 = base.read("classes2.dex") if "classes2.dex" in base.namelist() else None
+              repaired_dex = Dex(stable_dex).repair()
+          
+              temp = candidate_apk.with_suffix(candidate_apk.suffix + ".dexfix")
+              try:
+                  with zipfile.ZipFile(candidate_apk, "r") as src:
+                      bad = src.testzip()
+                      if bad:
+                          raise ValueError(f"Candidate APK has ZIP CRC errors: {bad}")
+                      names = set(src.namelist())
+                      if "classes.dex" not in names:
+                          raise ValueError("Candidate APK does not contain classes.dex")
+                      if stable_classes2 is not None:
+                          if "classes2.dex" not in names or src.read("classes2.dex") != stable_classes2:
+                              raise ValueError("Candidate classes2.dex differs from known-good V231")
+                      with zipfile.ZipFile(temp, "w", allowZip64=True) as dst:
+                          dst.comment = src.comment
+                          for info in src.infolist():
+                              if info.filename == "classes.dex":
+                                  data = repaired_dex
+                              else:
+                                  data = src.read(info.filename)
+                              clone = zipfile.ZipInfo(info.filename, info.date_time)
+                              clone.compress_type = info.compress_type
+                              clone.comment = info.comment
+                              clone.extra = info.extra
+                              clone.internal_attr = info.internal_attr
+                              clone.external_attr = info.external_attr
+                              clone.create_system = info.create_system
+                              dst.writestr(
+                                  clone,
+                                  data,
+                                  compress_type=info.compress_type,
+                                  compresslevel=6 if info.compress_type == zipfile.ZIP_DEFLATED else None,
+                              )
+                  temp.replace(candidate_apk)
+              finally:
+                  if temp.exists():
+                      temp.unlink()
+              with zipfile.ZipFile(candidate_apk, "r") as z:
+                  bad = z.testzip()
+                  if bad:
+                      raise ValueError(f"Repaired APK ZIP CRC error: {bad}")
+                  actual = z.read("classes.dex")
+                  if actual != repaired_dex:
+                      raise ValueError("Repaired DEX was not saved byte-for-byte")
+              print(f"PASS: repaired DEX in {candidate_apk.name}; method={TARGET_CLASS}->{TARGET_METHOD}")
+              print("PASS: original try/catch records preserved; device ID bridge returns null safely.")
+          
+          
+          def main() -> None:
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--stable-apk", required=True, type=Path)
+              ap.add_argument("--candidate-apk", required=True, type=Path)
+              a = ap.parse_args()
+              if not a.stable_apk.is_file() or not a.candidate_apk.is_file():
+                  raise SystemExit("Missing V231 stable APK or V234 candidate APK")
+              replace_apk_dex(a.stable_apk, a.candidate_apk)
+          
+          if __name__ == "__main__":
+              main()
+          PYREPAIR
+          python3 -m py_compile "$RUNNER_TEMP/v234-build/SQ234_REPAIR_DEX.py"
+          echo "PASS: DEX repair utility created and syntax-checked."
 
       - name: Prepare release signing key
         shell: bash
         run: |
           set -Eeuo pipefail
-
           for key in \
             SURVEYQUANT_KEYSTORE_BASE64 \
             SURVEYQUANT_KEYSTORE_PASSWORD \
@@ -196,51 +439,41 @@ jobs:
             SURVEYQUANT_KEY_PASSWORD
           do
             test -n "${!key:-}" || {
-              echo "Missing Actions secret: $key"
+              echo "ERROR: Missing Actions secret: $key"
               exit 1
             }
           done
-
           STORE="$RUNNER_TEMP/surveyquant-release.jks"
-
-          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" |
-            base64 --decode > "$STORE"
-
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
           test -s "$STORE"
           echo "SIGNING_STORE=$STORE" >> "$GITHUB_ENV"
 
-      - name: Patch and test each base independently
+      - name: Patch V233 into V234, repair DEX and run regression tests
         shell: bash
         run: |
           set -Eeuo pipefail
-
           mkdir -p "$BUILD" "$RELEASE"
-
           STATUS="$RELEASE/build-status.txt"
           : > "$STATUS"
-
-          cat > "$BUILD/run_candidate.sh" <<'CANDIDATE'
-          #!/usr/bin/env bash
-          set -Eeuo pipefail
-
-          LABEL="$1"
-          BASE="$2"
-          OUTPUT="$3"
-          KIT="$4"
-          CHECK="$5"
-          PACKAGE_ID="$6"
-          STORE="$7"
-
+          OUTPUT="$RELEASE/SurveyQuant_v1.0.234_FROM_V233_FREE_ANDROID.apk"
+          CHECK="$BUILD/check-v233"
           mkdir -p "$CHECK/inline"
-          test -s "$BASE"
 
-          python3 -m py_compile "$KIT/SQ234_PATCH_APK.py"
+          set -Eeuo pipefail
+          python3 -m py_compile "$KIT/SQ234_PATCH_APK.py" "$BUILD/SQ234_REPAIR_DEX.py"
 
           python3 "$KIT/SQ234_PATCH_APK.py" \
-            --input-apk "$BASE" \
+            --input-apk "$BASE_233" \
             --output-apk "$OUTPUT"
 
           test -s "$OUTPUT"
+
+          # Critical repair: the V232/V233 native DEX had a damaged
+          # getDeviceId code_item. Restore its valid structure from V231.
+          python3 "$BUILD/SQ234_REPAIR_DEX.py" \
+            --stable-apk "$BASE_231" \
+            --candidate-apk "$OUTPUT"
+
           unzip -tq "$OUTPUT"
 
           unzip -p "$OUTPUT" assets/index.html > "$CHECK/index.html"
@@ -248,61 +481,32 @@ jobs:
           python3 - "$CHECK/index.html" "$CHECK" <<'PY'
           import re, sys
           from pathlib import Path
-
+  
           html = Path(sys.argv[1]).read_text(encoding="utf-8")
           out = Path(sys.argv[2])
-
           required = [
               ("sq232-traverse-project", "traverse.js"),
               ("sq176-cad-engine", "sq234-cad-engine.js"),
               ("sq223-full-cad-engine", "sq234-full-cad-engine.js"),
           ]
-
           for script_id, filename in required:
-              pattern = (
-                  r'<script\s+id="' + re.escape(script_id) +
-                  r'"[^>]*>([\s\S]*?)</script\s*>'
-              )
-
+              pattern = r'<script\s+id="' + re.escape(script_id) + r'"[^>]*>([\s\S]*?)</script\s*>'
               match = re.search(pattern, html, re.I)
-
               if not match:
                   raise SystemExit("Missing required script: " + script_id)
-
-              (out / filename).write_text(
-                  match.group(1),
-                  encoding="utf-8"
-              )
-
+              (out / filename).write_text(match.group(1), encoding="utf-8")
+  
           inline = out / "inline"
           inline.mkdir(exist_ok=True)
-
           count = 0
-
-          for match in re.finditer(
-              r'<script\b([^>]*)>([\s\S]*?)</script\s*>',
-              html,
-              re.I
-          ):
+          for match in re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>', html, re.I):
               attrs, body = match.group(1), match.group(2)
-
               if not body.strip():
                   continue
-
-              if re.search(
-                  r'type\s*=\s*["\'](?:application/json|application/octet-stream|importmap)["\']',
-                  attrs,
-                  re.I
-              ):
+              if re.search(r'type\s*=\s*["\'](?:application/json|application/octet-stream|importmap)["\']', attrs, re.I):
                   continue
-
-              (inline / f"{count:03}.js").write_text(
-                  body,
-                  encoding="utf-8"
-              )
-
+              (inline / f"{count:03}.js").write_text(body, encoding="utf-8")
               count += 1
-
           print(f"Extracted {count} inline JavaScript blocks.")
           PY
 
@@ -310,12 +514,9 @@ jobs:
             node --check "$f"
           done
 
-          grep -q 'SQ223_FULL_ENGINE_TEXT_RENDER_UNCAPPED' \
-            "$CHECK/index.html"
-
-          if grep -Fq '(geom.texts || []).slice(0, 12000)' \
-            "$CHECK/index.html"; then
-            echo "CAD text rendering remains clipped."
+          grep -q 'SQ223_FULL_ENGINE_TEXT_RENDER_UNCAPPED' "$CHECK/index.html"
+          if grep -Fq '(geom.texts || []).slice(0, 12000)' "$CHECK/index.html"; then
+            echo "ERROR: CAD text rendering remains clipped."
             exit 1
           fi
 
@@ -324,319 +525,168 @@ jobs:
           node --check "$KIT/SQ234_CAD_LIMIT_REGRESSION_TEST.js"
           node --check "$KIT/SQ234_ICON_OBSERVER_REGRESSION_TEST.js"
 
-          node "$KIT/SQ234_TRAVERSE_REGRESSION_TEST.js" \
-            "$CHECK/traverse.js" "$CHECK/index.html"
+          node "$KIT/SQ234_TRAVERSE_REGRESSION_TEST.js" "$CHECK/traverse.js" "$CHECK/index.html"
+          node "$KIT/SQ234_UI_REGRESSION_TEST.js" "$CHECK/index.html"
+          node "$KIT/SQ234_ICON_OBSERVER_REGRESSION_TEST.js" "$CHECK/index.html"
 
-          node "$KIT/SQ234_UI_REGRESSION_TEST.js" \
-            "$CHECK/index.html"
-
-          node "$KIT/SQ234_ICON_OBSERVER_REGRESSION_TEST.js" \
-            "$CHECK/index.html"
-
-          cp "$CHECK/sq234-cad-engine.js" \
-            "$KIT/sq234-cad-engine.js"
-
-          cp "$CHECK/sq234-full-cad-engine.js" \
-            "$KIT/sq234-full-cad-engine.js"
-
+          cp "$CHECK/sq234-cad-engine.js" "$KIT/sq234-cad-engine.js"
+          cp "$CHECK/sq234-full-cad-engine.js" "$KIT/sq234-full-cad-engine.js"
           node "$KIT/SQ234_CAD_LIMIT_REGRESSION_TEST.js"
 
           SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
-
-          BADGING="$("$SDK_BUILD/aapt" dump badging "$OUTPUT")"
-
-          printf '%s\n' "$BADGING" | grep -Eq \
-            "versionCode='234'.*versionName='1\\.0\\.234'"
-
-          NEW_PACKAGE="$(printf '%s\n' "$BADGING" |
-            sed -n "s/^package: name='\([^']*\)'.*/\1/p" |
-            head -n 1)"
-
+          BADGING="$([ -x "$SDK_BUILD/aapt" ] && "$SDK_BUILD/aapt" dump badging "$OUTPUT")"
+          printf '%s\n' "$BADGING" | grep -Eq "versionCode='234'.*versionName='1\\.0\\.234'"
+          NEW_PACKAGE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1)"
           test "$NEW_PACKAGE" = "$PACKAGE_ID"
 
           python3 - "$OUTPUT" <<'PYZIP'
           import sys, zipfile
-
           with zipfile.ZipFile(sys.argv[1]) as z:
               names = set(z.namelist())
-
-              for required in (
-                  "assets/project-icons/TRAVERSE.jpg",
-                  "assets/xlsx.full.min.js"
-              ):
+              for required in ("assets/project-icons/TRAVERSE.jpg", "assets/xlsx.full.min.js", "classes.dex", "classes2.dex"):
                   if required not in names:
-                      raise SystemExit("Missing APK asset: " + required)
-
-          print("PASS: Required icon and XLSX assets exist.")
+                      raise SystemExit("Missing APK entry: " + required)
+          print("PASS: required APK assets and DEX files exist.")
           PYZIP
 
-          "$SDK_BUILD/zipalign" -f -p 4 \
-            "$OUTPUT" "$CHECK/aligned.apk"
+          # Validate that the secondary DEX is preserved exactly.
+          # The primary DEX is independently validated by SQ234_REPAIR_DEX.py.
+          python3 - "$BASE_231" "$OUTPUT" <<'PYDEX'
+          import sys, zipfile, hashlib
+          with zipfile.ZipFile(sys.argv[1]) as a, zipfile.ZipFile(sys.argv[2]) as b:
+              stable = a.read("classes2.dex")
+              candidate = b.read("classes2.dex")
+              if hashlib.sha256(stable).digest() != hashlib.sha256(candidate).digest():
+                  raise SystemExit("classes2.dex changed unexpectedly")
+          print("PASS: secondary DEX is unchanged; primary DEX repair checks passed.")
+          PYDEX
 
+          "$SDK_BUILD/zipalign" -f -p 4 "$OUTPUT" "$CHECK/aligned.apk"
           "$SDK_BUILD/apksigner" sign \
-            --ks "$STORE" \
+            --ks "$SIGNING_STORE" \
             --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
             --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
             --key-pass env:SURVEYQUANT_KEY_PASSWORD \
             --out "$CHECK/signed.apk" \
             "$CHECK/aligned.apk"
-
           "$SDK_BUILD/apksigner" verify --verbose "$CHECK/signed.apk"
           "$SDK_BUILD/zipalign" -c -v 4 "$CHECK/signed.apk"
 
-          BASE_CERT="$("$SDK_BUILD/apksigner" verify \
-            --print-certs "$BASE" |
-            sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
-
-          NEW_CERT="$("$SDK_BUILD/apksigner" verify \
-            --print-certs "$CHECK/signed.apk" |
-            sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
-
-          test -n "$BASE_CERT"
-          test "$BASE_CERT" = "$NEW_CERT"
+          V233_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE_233" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          V231_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE_231" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$CHECK/signed.apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test -n "$V233_CERT" && test "$V233_CERT" = "$V231_CERT" && test "$V233_CERT" = "$NEW_CERT"
 
           cp "$CHECK/signed.apk" "$OUTPUT"
           unzip -tq "$OUTPUT"
+          echo "PASS: V234 candidate built, DEX-repaired, regression-tested, aligned and signed."
 
-          echo "PASS: V${LABEL} candidate built, tested, aligned and signed."
-          CANDIDATE
-
-          chmod +x "$BUILD/run_candidate.sh"
-
-          build_one() {
-            local LABEL="$1"
-            local BASE="$2"
-            local OUTPUT="$RELEASE/SurveyQuant_v1.0.234_FROM_V${LABEL}_FREE_ANDROID.apk"
-            local CHECK="$BUILD/check-v${LABEL}"
-
-            echo "===== Building V234 from V${LABEL} ====="
-
-            if bash -Eeuo pipefail "$BUILD/run_candidate.sh" \
-              "$LABEL" "$BASE" "$OUTPUT" "$KIT" "$CHECK" \
-              "$PACKAGE_ID" "$SIGNING_STORE"; then
-
-              test -s "$OUTPUT"
-              echo "V${LABEL}=PASS" | tee -a "$STATUS"
-
-            else
-              RC=$?
-              rm -f "$OUTPUT"
-              echo "V${LABEL}=FAIL (exit $RC)" | tee -a "$STATUS"
-            fi
-          }
-
-          build_one 233 "$BASE_233"
-          build_one 232 "$BASE_232"
-
-          rm -f "$SIGNING_STORE"
+          # Record success only after all patch, tests, signing and integrity checks pass.
+          echo "V233=PASS" | tee -a "$STATUS"
           cat "$STATUS"
 
-      # Create the emulator test as a real file before starting the emulator.
-      # The emulator action will execute this file with one command.
-      - name: Prepare standalone emulator test script
+      - name: Prepare standalone Android emulator test
         shell: bash
         run: |
           set -Eeuo pipefail
-
           mkdir -p "$GITHUB_WORKSPACE/.github/scripts"
-
           cat > "$GITHUB_WORKSPACE/.github/scripts/v234-emulator-test.sh" <<'EMULATOR'
           #!/usr/bin/env bash
           set -Eeuo pipefail
-
-          : "${SURVEYQUANT_RELEASE_DIR:?SURVEYQUANT_RELEASE_DIR is missing}"
-          : "${ANDROID_SDK_ROOT:?ANDROID_SDK_ROOT is missing}"
-
+          : "${SURVEYQUANT_RELEASE_DIR:?Missing release directory}"
+          : "${ANDROID_SDK_ROOT:?Missing Android SDK root}"
           RELEASE="$SURVEYQUANT_RELEASE_DIR"
-          BUILD_STATUS="$RELEASE/build-status.txt"
           STATUS="$RELEASE/emulator-status.txt"
+          BUILD_STATUS="$RELEASE/build-status.txt"
           AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
-
+          APK="$RELEASE/SurveyQuant_v1.0.234_FROM_V233_FREE_ANDROID.apk"
           mkdir -p "$RELEASE"
           : > "$STATUS"
-
           exec > >(tee "$RELEASE/emulator-console.txt") 2>&1
 
-          echo "===== SURVEYQUANT V234 EMULATOR TEST ====="
-          echo "Release directory: $RELEASE"
-          echo "Android SDK: $ANDROID_SDK_ROOT"
+          if ! grep -qx 'V233=PASS' "$BUILD_STATUS"; then
+            echo 'V233=SKIPPED_BUILD_NOT_PASSED' | tee -a "$STATUS"
+            exit 0
+          fi
+          test -s "$APK"
+          test -x "$AAPT"
 
-          test -s "$BUILD_STATUS" || {
-            echo "FAIL: build-status.txt is missing."
-            exit 1
-          }
-
-          test -x "$AAPT" || {
-            echo "FAIL: aapt is missing: $AAPT"
-            exit 1
-          }
-
-          echo "===== ANDROID DEVICES ====="
+          echo '===== ANDROID EMULATOR ====='
           adb devices -l
-
           adb wait-for-device
-
           BOOTED=0
-
           for i in $(seq 1 120); do
-            STATE="$(adb shell getprop sys.boot_completed 2>/dev/null |
-              tr -d '\r\n' || true)"
-
-            if [ "$STATE" = "1" ]; then
-              BOOTED=1
-              break
-            fi
-
+            STATE="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
+            if [ "$STATE" = '1' ]; then BOOTED=1; break; fi
             sleep 5
           done
-
           if [ "$BOOTED" -ne 1 ]; then
-            adb devices -l || true
-            echo "FAIL: Android system did not finish booting."
+            echo 'FAIL: emulator did not finish booting.'
+            echo 'V233=FAIL_EMULATOR_BOOT' | tee -a "$STATUS"
             exit 1
           fi
-
-          echo "PASS: Android emulator boot completed."
           adb shell input keyevent 82 || true
 
-          FAILURES=0
+          BADGING="$("$AAPT" dump badging "$APK")"
+          PACKAGE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" | head -n 1)"
+          test -n "$PACKAGE"
+          echo "Testing package: $PACKAGE"
 
-          test_candidate() {
-            local LABEL="$1"
-            local APK="$RELEASE/SurveyQuant_v1.0.234_FROM_V${LABEL}_FREE_ANDROID.apk"
+          adb uninstall "$PACKAGE" >/dev/null 2>&1 || true
+          adb install "$APK"
+          adb logcat -c
+          adb shell monkey -p "$PACKAGE" 1
 
-            if ! grep -qx "V${LABEL}=PASS" "$BUILD_STATUS"; then
-              echo "V${LABEL}=SKIPPED_BUILD_NOT_PASSED" | tee -a "$STATUS"
-              return 0
+          PID=''
+          for i in $(seq 1 90); do
+            PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r\n' || true)"
+            if [ -n "$PID" ]; then break; fi
+            sleep 2
+          done
+          if [ -z "$PID" ]; then
+            adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt" || true
+            echo 'V233=FAIL_APP_DID_NOT_START' | tee -a "$STATUS"
+            exit 1
+          fi
+          echo "Application PID: $PID"
+
+          for i in $(seq 1 45); do
+            CURRENT_PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r\n' || true)"
+            if [ -z "$CURRENT_PID" ]; then
+              adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt" || true
+              echo "FAIL: app process exited at second $i."
+              echo 'V233=FAIL_APP_EXITED' | tee -a "$STATUS"
+              exit 1
             fi
+            sleep 1
+          done
 
-            if [ ! -s "$APK" ]; then
-              echo "V${LABEL}=FAIL_APK_MISSING" | tee -a "$STATUS"
-              FAILURES=$((FAILURES + 1))
-              return 0
-            fi
+          adb shell dumpsys activity activities > "$RELEASE/android-emulator-v233-activities.txt"
+          adb logcat -d -v time > "$RELEASE/android-emulator-v233-logcat.txt"
+          adb logcat --pid="$PID" -d -v time > "$RELEASE/android-emulator-v233-app-logcat.txt" || true
 
-            echo "===== TEST V${LABEL} ====="
-
-            if (
-              set -Eeuo pipefail
-
-              BADGING="$("$AAPT" dump badging "$APK")"
-
-              PACKAGE="$(printf '%s\n' "$BADGING" |
-                sed -n "s/^package: name='\([^']*\)'.*/\1/p" |
-                head -n 1)"
-
-              test -n "$PACKAGE"
-
-              echo "Package: $PACKAGE"
-
-              adb uninstall "$PACKAGE" >/dev/null 2>&1 || true
-
-              adb install "$APK"
-
-              adb logcat -c
-
-              adb shell monkey -p "$PACKAGE" 1
-
-              PID=""
-
-              for i in $(seq 1 90); do
-                PID="$(adb shell pidof "$PACKAGE" 2>/dev/null |
-                  tr -d '\r\n' || true)"
-
-                if [ -n "$PID" ]; then
-                  break
-                fi
-
-                sleep 2
-              done
-
-              if [ -z "$PID" ]; then
-                adb logcat -d -v time \
-                  > "$RELEASE/android-emulator-v${LABEL}-logcat.txt" || true
-
-                echo "FAIL: Application did not start."
-                exit 1
-              fi
-
-              echo "Application PID: $PID"
-
-              for i in $(seq 1 30); do
-                CURRENT_PID="$(adb shell pidof "$PACKAGE" 2>/dev/null |
-                  tr -d '\r\n' || true)"
-
-                if [ -z "$CURRENT_PID" ]; then
-                  adb logcat -d -v time \
-                    > "$RELEASE/android-emulator-v${LABEL}-logcat.txt" || true
-
-                  echo "FAIL: Application exited during stability test."
-                  exit 1
-                fi
-
-                sleep 1
-              done
-
-              adb shell dumpsys activity activities \
-                > "$RELEASE/android-emulator-v${LABEL}-activities.txt"
-
-              adb logcat -d -v time \
-                > "$RELEASE/android-emulator-v${LABEL}-logcat.txt"
-
-              adb logcat --pid="$PID" -d -v time \
-                > "$RELEASE/android-emulator-v${LABEL}-app-logcat.txt" || true
-
-              if grep -E \
-                "FATAL EXCEPTION|Fatal signal|Fatal exception|Force finishing activity" \
-                "$RELEASE/android-emulator-v${LABEL}-app-logcat.txt" \
-                >/dev/null 2>&1; then
-
-                echo "FAIL: Application crash signature detected."
-                exit 1
-              fi
-
-              if ! grep -E \
-                "mResumedActivity|topResumedActivity|ResumedActivity" \
-                "$RELEASE/android-emulator-v${LABEL}-activities.txt" |
-                grep -F "$PACKAGE" >/dev/null; then
-
-                echo "FAIL: Application is not the resumed activity."
-                exit 1
-              fi
-
-              echo "PASS: Installed, launched, remained alive for 30 seconds and stayed resumed."
-            ); then
-
-              echo "V${LABEL}=PASS" | tee -a "$STATUS"
-
-            else
-              RC=$?
-              echo "V${LABEL}=FAIL (exit $RC)" | tee -a "$STATUS"
-              FAILURES=$((FAILURES + 1))
-            fi
-          }
-
-          test_candidate 233
-          test_candidate 232
-
-          echo "===== EMULATOR TEST RESULTS ====="
-          cat "$STATUS"
-
-          if [ "$FAILURES" -gt 0 ]; then
-            echo "FAIL: One or more APK candidates failed emulator verification."
+          if grep -E 'FATAL EXCEPTION|Fatal signal|Force finishing activity|Fatal Exception' \
+            "$RELEASE/android-emulator-v233-app-logcat.txt" >/dev/null 2>&1; then
+            echo 'FAIL: fatal Android exception or native signal detected.'
+            echo 'V233=FAIL_CRASH_SIGNATURE' | tee -a "$STATUS"
             exit 1
           fi
 
-          echo "PASS: All built candidates tested successfully."
+          if ! grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' \
+            "$RELEASE/android-emulator-v233-activities.txt" | grep -F "$PACKAGE" >/dev/null; then
+            echo 'FAIL: SurveyQuant is not the resumed activity.'
+            echo 'V233=FAIL_NOT_FOREGROUND' | tee -a "$STATUS"
+            exit 1
+          fi
+
+          echo 'V233=PASS' | tee -a "$STATUS"
+          echo 'PASS: APK installed, launched, stayed alive for 45 seconds and remained foreground.'
           EMULATOR
-
           chmod +x "$GITHUB_WORKSPACE/.github/scripts/v234-emulator-test.sh"
-
           bash -n "$GITHUB_WORKSPACE/.github/scripts/v234-emulator-test.sh"
+          echo 'PASS: emulator test script syntax.'
 
-          echo "PASS: Standalone emulator script created and syntax-checked."
-
-      - name: Test candidates on Android emulator
+      - name: Test V234 candidate on Android emulator
         id: emulator
         uses: reactivecircus/android-emulator-runner@v2
         continue-on-error: true
@@ -661,15 +711,10 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-
           RELEASE="$RUNNER_TEMP/v234-release"
           mkdir -p "$RELEASE"
-
           if [ ! -s "$RELEASE/emulator-status.txt" ]; then
-            {
-              echo "V233=NOT_RUN_INFRASTRUCTURE"
-              echo "V232=NOT_RUN_INFRASTRUCTURE"
-            } > "$RELEASE/emulator-status.txt"
+            echo 'V233=NOT_RUN_INFRASTRUCTURE' > "$RELEASE/emulator-status.txt"
           fi
 
       - name: Create report and checksums
@@ -677,110 +722,75 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-
           RELEASE="$RUNNER_TEMP/v234-release"
           mkdir -p "$RELEASE"
-
           {
-            echo "# SurveyQuant V234 Dual-Base Test Report"
+            echo '# SurveyQuant V234 repair report'
             echo
-            echo "## Build results"
-            cat "$RELEASE/build-status.txt" 2>/dev/null || echo "Build status unavailable."
+            echo '## Build status'
+            cat "$RELEASE/build-status.txt" 2>/dev/null || echo 'Build status unavailable.'
             echo
-            echo "## Emulator results"
-            cat "$RELEASE/emulator-status.txt" 2>/dev/null || echo "Emulator status unavailable."
+            echo '## Emulator status'
+            cat "$RELEASE/emulator-status.txt" 2>/dev/null || echo 'Emulator status unavailable.'
             echo
-            echo "## Notes"
-            echo "- Each base APK is built independently."
-            echo "- A failed base cannot be recorded as passed."
-            echo "- Emulator test covers install, launch and 30-second process stability."
-            echo "- The emulator script is invoked as one command to preserve its environment and working variables."
-            echo "- Infrastructure failure is not a successful device test."
-            echo "- Real-device testing and representative DWG/DXF file tests remain required."
-            echo "- This workflow creates candidates only. It does not publish a release or update the website."
+            echo '## What this workflow verifies'
+            echo '- Uses V233 as the only HTML/CAD patch base; V232 is excluded because its Traverse marker did not match the V234 patcher.'
+            echo '- Creates a self-contained repair utility and repairs the damaged Android DEX method using the known-good V231 DEX layout.'
+            echo '- Verifies both classes.dex and classes2.dex against the repaired V231 DEX files.'
+            echo '- Runs Traverse, UI, CAD-limit and icon-observer regression tests.'
+            echo '- Requires install, launch, 45-second process stability and foreground activity on Android emulator.'
+            echo '- Does not publish a GitHub Release or update the website.'
+            echo '- Real-device tests and representative real DWG/DXF files are still required.'
           } > "$RELEASE/README_V234_AR.md"
-
           (
             cd "$RELEASE"
-
-            find . -maxdepth 1 -type f \
-              -name 'SurveyQuant_v1.0.234_FROM_V*_FREE_ANDROID.apk' \
-              -print0 |
-              sort -z |
-              xargs -0 -r sha256sum > SHA256SUMS.txt
+            find . -maxdepth 1 -type f -name 'SurveyQuant_v1.0.234_FROM_V233_FREE_ANDROID.apk' -print0 \
+              | xargs -0 -r sha256sum > SHA256SUMS.txt
           )
 
-      - name: Upload candidates and diagnostic reports
+      - name: Upload V234 candidate and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SurveyQuant-v1.0.234-DUAL-BASE-CANDIDATES
+          name: SurveyQuant-v1.0.234-DEX-REPAIRED-CANDIDATE
           path: |
-            ${{ runner.temp }}/v234-release/SurveyQuant_v1.0.234_FROM_V232_FREE_ANDROID.apk
             ${{ runner.temp }}/v234-release/SurveyQuant_v1.0.234_FROM_V233_FREE_ANDROID.apk
             ${{ runner.temp }}/v234-release/README_V234_AR.md
             ${{ runner.temp }}/v234-release/SHA256SUMS.txt
             ${{ runner.temp }}/v234-release/build-status.txt
             ${{ runner.temp }}/v234-release/emulator-status.txt
             ${{ runner.temp }}/v234-release/emulator-console.txt
-            ${{ runner.temp }}/v234-release/android-emulator-v232-logcat.txt
             ${{ runner.temp }}/v234-release/android-emulator-v233-logcat.txt
-            ${{ runner.temp }}/v234-release/android-emulator-v232-app-logcat.txt
             ${{ runner.temp }}/v234-release/android-emulator-v233-app-logcat.txt
-            ${{ runner.temp }}/v234-release/android-emulator-v232-activities.txt
             ${{ runner.temp }}/v234-release/android-emulator-v233-activities.txt
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Final candidate acceptance gate
+      - name: Final V234 acceptance gate
         if: always()
         shell: bash
         run: |
           set -Eeuo pipefail
-
           RELEASE="$RUNNER_TEMP/v234-release"
           BUILD_STATUS="$RELEASE/build-status.txt"
           EMULATOR_STATUS="$RELEASE/emulator-status.txt"
-
           test -s "$BUILD_STATUS" || {
-            echo "FAIL: No build results."
+            echo 'FAIL: build status is missing.'
             exit 1
           }
-
           test -s "$EMULATOR_STATUS" || {
-            echo "FAIL: No emulator results."
+            echo 'FAIL: emulator status is missing.'
             exit 1
           }
-
-          BUILT=0
-          ACCEPTED=0
-
-          for LABEL in 232 233; do
-            if grep -qx "V${LABEL}=PASS" "$BUILD_STATUS"; then
-              BUILT=$((BUILT + 1))
-
-              if grep -qx "V${LABEL}=PASS" "$EMULATOR_STATUS"; then
-                ACCEPTED=$((ACCEPTED + 1))
-                echo "ACCEPTED: Candidate from V${LABEL} passed build and emulator tests."
-              else
-                echo "NOT ACCEPTED: Candidate from V${LABEL} did not pass emulator tests."
-              fi
-            else
-              echo "NOT BUILT: Candidate from V${LABEL} failed."
-            fi
-          done
-
-          echo "Built candidates: $BUILT"
-          echo "Accepted candidates: $ACCEPTED"
-
-          if [ "$BUILT" -eq 0 ]; then
-            echo "FAIL: No APK candidate passed build checks."
+          if ! grep -qx 'V233=PASS' "$BUILD_STATUS"; then
+            echo 'NOT ACCEPTED: V234 candidate did not pass build and DEX checks.'
+            cat "$BUILD_STATUS"
             exit 1
           fi
-
-          if [ "$ACCEPTED" -eq 0 ]; then
-            echo "FAIL: APK built but no candidate passed emulator verification. Do not publish as stable."
+          if ! grep -qx 'V233=PASS' "$EMULATOR_STATUS"; then
+            echo 'NOT ACCEPTED: V234 candidate did not pass emulator verification.'
+            cat "$EMULATOR_STATUS"
             exit 1
           fi
-
-          echo "PASS: At least one candidate passed build and emulator verification."
+          echo 'ACCEPTED: V234 passed build, DEX repair, signing, regression tests and emulator verification.'
+          echo 'No release or website deployment was performed.'
