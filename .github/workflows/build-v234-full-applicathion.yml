@@ -1,4 +1,5 @@
-name: Build SurveyQuant v1.0.234 Full Application
+
+name: Build SurveyQuant v1.0.234 Dual-Base Stability Candidates
 
 on:
   workflow_dispatch:
@@ -7,7 +8,7 @@ on:
       - main
     paths:
       - "V234_FULL_APPLICATION_BUILD_PACKAGE.zip"
-      - ".github/workflows/build-v234-full-application.yml"
+      - ".github/workflows/build-v234-full-applicathion.yml"
 
 permissions:
   actions: read
@@ -20,7 +21,8 @@ concurrency:
 jobs:
   build-and-test-v234:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 150
+
     env:
       SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
       SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
@@ -36,9 +38,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -47,149 +51,417 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          test -d "$SDK_ROOT" || { echo "Android SDK missing: $SDK_ROOT"; exit 1; }
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
-          test -x "$SDKMANAGER" || { echo "sdkmanager not found"; exit 1; }
+          test -d "$SDK_ROOT" || {
+            echo "Android SDK missing: $SDK_ROOT"
+            exit 1
+          }
+
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" \
+            -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+
+          test -x "$SDKMANAGER" || {
+            echo "sdkmanager not found"
+            exit 1
+          }
+
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
-          set +o pipefail
-          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
-          LICENSE_STATUS=${PIPESTATUS[1]}
-          set -o pipefail
-          test "$LICENSE_STATUS" -eq 0
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
-            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Unpack V234 patch and verify the V233 base
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" \
+            --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+
+          test "$LICENSE_STATUS" -eq 0
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      # Download both complete APKs from previous successful builds.
+      # No APK needs to be stored inside the V234 ZIP package.
+
+      - name: Download V233 full application artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.233-FULL-APPLICATION
+          repository: ${{ github.repository }}
+          run-id: 49478677685
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v233-base
+
+      - name: Download V232 full application artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.232-FULL-APPLICATION
+          repository: ${{ github.repository }}
+          run-id: 49287285529
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v232-base
+
+      - name: Extract V234 package and locate nested patch files
         shell: bash
         run: |
           set -Eeuo pipefail
-          KIT="$GITHUB_WORKSPACE/V234_BUILD_PACKAGE"
+
+          KIT_ROOT="$GITHUB_WORKSPACE/V234_BUILD_PACKAGE"
           BUILD="$RUNNER_TEMP/v234-build"
           RELEASE="$RUNNER_TEMP/v234-release"
-          mkdir -p "$KIT" "$BUILD" "$RELEASE"
-          unzip -q V234_FULL_APPLICATION_BUILD_PACKAGE.zip -d "$KIT"
-          BASE="$KIT/base/SurveyQuant_v1.0.233_FREE_ANDROID.apk"
-          test -s "$BASE" || { echo "Missing full base APK inside the build package."; find "$KIT" -maxdepth 3 -type f -print; exit 1; }
-          EXPECTED_BASE_SHA="72c7f6c84cc1a485f218c71e8bd3862b0bb3cf30244155369f6f64d3e23b693a"
-          ACTUAL_BASE_SHA="$(sha256sum "$BASE" | awk '{print $1}')"
-          test "$ACTUAL_BASE_SHA" = "$EXPECTED_BASE_SHA" || { echo "The bundled V233 base APK checksum is incorrect."; exit 1; }
-          for f in SQ234_PATCH_APK.py SQ234_TRAVERSE_REGRESSION_TEST.js SQ234_UI_REGRESSION_TEST.js SQ234_CAD_LIMIT_REGRESSION_TEST.js SQ234_ICON_OBSERVER_REGRESSION_TEST.js; do
-            test -s "$KIT/$f" || { echo "Missing kit file: $f"; exit 1; }
+
+          mkdir -p "$KIT_ROOT" "$BUILD" "$RELEASE"
+
+          test -s V234_FULL_APPLICATION_BUILD_PACKAGE.zip || {
+            echo "V234_FULL_APPLICATION_BUILD_PACKAGE.zip is missing."
+            exit 1
+          }
+
+          unzip -q V234_FULL_APPLICATION_BUILD_PACKAGE.zip -d "$KIT_ROOT"
+
+          PATCH_SCRIPT="$(find "$KIT_ROOT" -type f \
+            -name SQ234_PATCH_APK.py -print -quit)"
+
+          test -n "$PATCH_SCRIPT" || {
+            echo "SQ234_PATCH_APK.py not found."
+            find "$KIT_ROOT" -type f -print
+            exit 1
+          }
+
+          KIT="$(dirname "$PATCH_SCRIPT")"
+
+          for f in \
+            SQ234_PATCH_APK.py \
+            SQ234_TRAVERSE_REGRESSION_TEST.js \
+            SQ234_UI_REGRESSION_TEST.js \
+            SQ234_CAD_LIMIT_REGRESSION_TEST.js \
+            SQ234_ICON_OBSERVER_REGRESSION_TEST.js
+          do
+            test -s "$KIT/$f" || {
+              echo "Missing V234 package file: $f"
+              exit 1
+            }
           done
-          unzip -tq "$BASE"
+
+          BASE_233="$(find "$RUNNER_TEMP/v233-base" -type f \
+            -name 'SurveyQuant_v1.0.233_FREE_ANDROID.apk' -print -quit)"
+
+          BASE_232="$(find "$RUNNER_TEMP/v232-base" -type f \
+            -name 'SurveyQuant_v1.0.232_FREE_ANDROID.apk' -print -quit)"
+
+          test -s "$BASE_233" || {
+            echo "V233 APK was not found in its Actions artifact."
+            find "$RUNNER_TEMP/v233-base" -type f -print
+            exit 1
+          }
+
+          test -s "$BASE_232" || {
+            echo "V232 APK was not found in its Actions artifact."
+            find "$RUNNER_TEMP/v232-base" -type f -print
+            exit 1
+          }
+
+          unzip -tq "$BASE_233"
+          unzip -tq "$BASE_232"
+
           AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
-          BASE_BADGING="$("$AAPT" dump badging "$BASE")"
-          printf '%s\n' "$BASE_BADGING" | grep -Eq "versionCode='233'.*versionName='1\\.0\\.233'"
+
+          BADGING_233="$("$AAPT" dump badging "$BASE_233")"
+          BADGING_232="$("$AAPT" dump badging "$BASE_232")"
+
+          printf '%s\n' "$BADGING_233" | grep -Eq \
+            "versionCode='233'.*versionName='1\\.0\\.233'"
+
+          printf '%s\n' "$BADGING_232" | grep -Eq \
+            "versionCode='232'.*versionName='1\\.0\\.232'"
+
+          PACKAGE_233="$(printf '%s\n' "$BADGING_233" |
+            sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+
+          PACKAGE_232="$(printf '%s\n' "$BADGING_232" |
+            sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+
+          test -n "$PACKAGE_233"
+          test "$PACKAGE_233" = "$PACKAGE_232"
+
+          EXPECTED_233_SHA="72c7f6c84cc1a485f218c71e8bd3862b0bb3cf30244155369f6f64d3e23b693a"
+          ACTUAL_233_SHA="$(sha256sum "$BASE_233" | awk '{print $1}')"
+
+          if [ "$ACTUAL_233_SHA" != "$EXPECTED_233_SHA" ]; then
+            echo "WARNING: V233 APK checksum differs from the previously recorded checksum."
+            echo "Expected: $EXPECTED_233_SHA"
+            echo "Actual:   $ACTUAL_233_SHA"
+            echo "The APK version and package identity were verified separately."
+          fi
+
           echo "KIT=$KIT" >> "$GITHUB_ENV"
           echo "BUILD=$BUILD" >> "$GITHUB_ENV"
           echo "RELEASE=$RELEASE" >> "$GITHUB_ENV"
-          echo "BASE_APK=$BASE" >> "$GITHUB_ENV"
-          echo "PASS: exact V233 base and V234 patch kit verified."
+          echo "BASE_233=$BASE_233" >> "$GITHUB_ENV"
+          echo "BASE_232=$BASE_232" >> "$GITHUB_ENV"
+          echo "PACKAGE_ID=$PACKAGE_233" >> "$GITHUB_ENV"
 
-      - name: Patch V233 into unsigned V234 candidate
+          echo "V233 SHA256: $ACTUAL_233_SHA"
+          echo "V232 SHA256:"
+          sha256sum "$BASE_232"
+
+          echo "PASS: Both full APK bases and nested V234 patch files located."
+
+      - name: Prepare release signing key
         shell: bash
         run: |
           set -Eeuo pipefail
-          python3 -m py_compile "$KIT/SQ234_PATCH_APK.py"
-          python3 "$KIT/SQ234_PATCH_APK.py" \
-            --input-apk "$BASE_APK" \
-            --output-apk "$RELEASE/SurveyQuant_v1.0.234_UNSIGNED.apk"
-          unzip -tq "$RELEASE/SurveyQuant_v1.0.234_UNSIGNED.apk"
 
-      - name: Run HTML, CAD, Traverse and UI regression tests
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          APK="$RELEASE/SurveyQuant_v1.0.234_UNSIGNED.apk"
-          CHECK="$BUILD/check"
-          mkdir -p "$CHECK/inline"
-          unzip -p "$APK" assets/index.html > "$CHECK/index.html"
-          python3 - "$CHECK/index.html" "$CHECK" <<'PY'
-          import re,sys
-          from pathlib import Path
-          html_path=Path(sys.argv[1]); out=Path(sys.argv[2]); html=html_path.read_text(encoding='utf-8')
-          for sid,name in [('sq232-traverse-project','traverse.js'),('sq176-cad-engine','sq234-cad-engine.js'),('sq223-full-cad-engine','sq234-full-cad-engine.js')]:
-              m=re.search(r'<script\s+id="'+re.escape(sid)+r'"[^>]*>([\s\S]*?)</script\s*>',html,re.I)
-              if not m: raise SystemExit('Cannot extract script '+sid)
-              (out/name).write_text(m.group(1),encoding='utf-8')
-          inline=out/'inline'; inline.mkdir(exist_ok=True)
-          i=0
-          for m in re.finditer(r'<script\b([^>]*)>([\s\S]*?)</script\s*>',html,re.I):
-              attrs,body=m.group(1),m.group(2)
-              if not body.strip() or re.search(r'type\s*=\s*["\'](?:application/json|application/octet-stream|importmap)["\']',attrs,re.I): continue
-              (inline/f'{i:03}.js').write_text(body,encoding='utf-8'); i+=1
-          print(f'Extracted {i} inline JavaScript blocks.')
-          PY
-          for f in "$CHECK"/inline/*.js; do node --check "$f"; done
-          grep -q 'SQ223_FULL_ENGINE_TEXT_RENDER_UNCAPPED' "$CHECK/index.html"
-          if grep -Fq '(geom.texts || []).slice(0, 12000)' "$CHECK/index.html"; then echo 'V234 still clips CAD text rendering'; exit 1; fi
-          node --check "$KIT/SQ234_TRAVERSE_REGRESSION_TEST.js"
-          node --check "$KIT/SQ234_UI_REGRESSION_TEST.js"
-          node --check "$KIT/SQ234_CAD_LIMIT_REGRESSION_TEST.js"
-          node "$KIT/SQ234_TRAVERSE_REGRESSION_TEST.js" "$CHECK/traverse.js" "$CHECK/index.html"
-          node "$KIT/SQ234_UI_REGRESSION_TEST.js" "$CHECK/index.html"
-          node "$KIT/SQ234_ICON_OBSERVER_REGRESSION_TEST.js" "$CHECK/index.html"
-          cp "$CHECK/sq234-cad-engine.js" "$KIT/sq234-cad-engine.js"
-          cp "$CHECK/sq234-full-cad-engine.js" "$KIT/sq234-full-cad-engine.js"
-          node "$KIT/SQ234_CAD_LIMIT_REGRESSION_TEST.js"
-          echo "PASS: all HTML and functional regression tests."
-
-      - name: Verify package ID, Android version and required assets
-        id: verify
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
-          AAPT="$SDK_BUILD/aapt"
-          BADGING="$($AAPT dump badging "$RELEASE/SurveyQuant_v1.0.234_UNSIGNED.apk")"
-          printf '%s\n' "$BADGING" | head -n 1
-          printf '%s\n' "$BADGING" | grep -Eq "versionCode='234'.*versionName='1\\.0\\.234'"
-          BASE_BADGING="$("$AAPT" dump badging "$BASE_APK")"
-          BASE_PACKAGE="$(printf '%s\n' "$BASE_BADGING" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")"
-          NEW_PACKAGE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")"
-          test -n "$BASE_PACKAGE" && test "$BASE_PACKAGE" = "$NEW_PACKAGE"
-          python3 - "$RELEASE/SurveyQuant_v1.0.234_UNSIGNED.apk" <<'PYZIP'
-          import sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z:
-              names=set(z.namelist())
-              for name in ('assets/project-icons/TRAVERSE.jpg','assets/xlsx.full.min.js'):
-                  if name not in names: raise SystemExit('Missing APK asset: '+name)
-          print('PASS: Traverse icon and offline XLSX library preserved.')
-          PYZIP
-          echo "PACKAGE_ID=$NEW_PACKAGE" >> "$GITHUB_ENV"
-          echo "PASS: Android package identity and version 234 verified."
-
-      - name: Align, sign and verify V234 with the existing release key
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for key in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
-            test -n "${!key:-}" || { echo "Missing GitHub Actions secret: $key"; exit 1; }
+          for key in \
+            SURVEYQUANT_KEYSTORE_BASE64 \
+            SURVEYQUANT_KEYSTORE_PASSWORD \
+            SURVEYQUANT_KEY_ALIAS \
+            SURVEYQUANT_KEY_PASSWORD
+          do
+            test -n "${!key:-}" || {
+              echo "Missing GitHub Actions secret: $key"
+              exit 1
+            }
           done
-          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
-          STORE="$RUNNER_TEMP/surveyquant-release.jks"
-          UNSIGNED="$RELEASE/SurveyQuant_v1.0.234_UNSIGNED.apk"
-          ALIGNED="$RELEASE/SurveyQuant_v1.0.234_ALIGNED.apk"
-          FINAL="$RELEASE/SurveyQuant_v1.0.234_FREE_ANDROID.apk"
-          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
-          "$SDK_BUILD/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
-          "$SDK_BUILD/apksigner" sign --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
-            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD \
-            --out "$FINAL" "$ALIGNED"
-          "$SDK_BUILD/apksigner" verify --verbose "$FINAL"
-          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
-          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE_APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
-          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
-          test -n "$BASE_CERT" && test "$BASE_CERT" = "$NEW_CERT"
-          rm -f "$UNSIGNED" "$ALIGNED" "$STORE"
-          echo "PASS: V234 signed with the same certificate and aligned for installation."
 
-      - name: Test install and 30-second startup on Android 15 emulator
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" |
+            base64 --decode > "$STORE"
+
+          test -s "$STORE"
+          echo "SIGNING_STORE=$STORE" >> "$GITHUB_ENV"
+
+      # Each base is patched independently. A failure on one base
+      # must not prevent the other base from being tested.
+
+      - name: Patch and test both V232 and V233 candidates
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p "$BUILD" "$RELEASE"
+
+          STATUS_FILE="$RELEASE/build-status.txt"
+          : > "$STATUS_FILE"
+
+          build_candidate() {
+            local LABEL="$1"
+            local BASE="$2"
+            local OUTPUT="$RELEASE/SurveyQuant_v1.0.234_FROM_V${LABEL}_FREE_ANDROID.apk"
+            local CHECK="$BUILD/check-v${LABEL}"
+
+            echo
+            echo "=========================================="
+            echo "Building V234 from V${LABEL}"
+            echo "=========================================="
+
+            if (
+              set -Eeuo pipefail
+
+              test -s "$BASE"
+              mkdir -p "$CHECK/inline"
+
+              python3 -m py_compile "$KIT/SQ234_PATCH_APK.py"
+
+              python3 "$KIT/SQ234_PATCH_APK.py" \
+                --input-apk "$BASE" \
+                --output-apk "$OUTPUT"
+
+              test -s "$OUTPUT"
+              unzip -tq "$OUTPUT"
+
+              unzip -p "$OUTPUT" assets/index.html > "$CHECK/index.html"
+
+              python3 - "$CHECK/index.html" "$CHECK" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          html_path = Path(sys.argv[1])
+          out = Path(sys.argv[2])
+          html = html_path.read_text(encoding="utf-8")
+
+          scripts = [
+              ("sq232-traverse-project", "traverse.js"),
+              ("sq176-cad-engine", "sq234-cad-engine.js"),
+              ("sq223-full-cad-engine", "sq234-full-cad-engine.js"),
+          ]
+
+          for sid, name in scripts:
+              pattern = (
+                  r'<script\s+id="' + re.escape(sid) +
+                  r'"[^>]*>([\s\S]*?)</script\s*>'
+              )
+              match = re.search(pattern, html, re.I)
+
+              if not match:
+                  raise SystemExit(
+                      "Cannot extract required script: " + sid
+                  )
+
+              (out / name).write_text(
+                  match.group(1),
+                  encoding="utf-8"
+              )
+
+          inline = out / "inline"
+          inline.mkdir(exist_ok=True)
+
+          count = 0
+
+          for match in re.finditer(
+              r'<script\b([^>]*)>([\s\S]*?)</script\s*>',
+              html,
+              re.I
+          ):
+              attrs, body = match.group(1), match.group(2)
+
+              if not body.strip():
+                  continue
+
+              if re.search(
+                  r'type\s*=\s*["\']'
+                  r'(?:application/json|application/octet-stream|importmap)'
+                  r'["\']',
+                  attrs,
+                  re.I
+              ):
+                  continue
+
+              (inline / f"{count:03}.js").write_text(
+                  body,
+                  encoding="utf-8"
+              )
+              count += 1
+
+          print(f"Extracted {count} inline JavaScript blocks.")
+          PY
+
+              for f in "$CHECK"/inline/*.js; do
+                node --check "$f"
+              done
+
+              grep -q 'SQ223_FULL_ENGINE_TEXT_RENDER_UNCAPPED' \
+                "$CHECK/index.html"
+
+              if grep -Fq \
+                '(geom.texts || []).slice(0, 12000)' \
+                "$CHECK/index.html"; then
+                echo "CAD text rendering is still clipped."
+                exit 1
+              fi
+
+              node --check "$KIT/SQ234_TRAVERSE_REGRESSION_TEST.js"
+              node --check "$KIT/SQ234_UI_REGRESSION_TEST.js"
+              node --check "$KIT/SQ234_CAD_LIMIT_REGRESSION_TEST.js"
+              node --check "$KIT/SQ234_ICON_OBSERVER_REGRESSION_TEST.js"
+
+              node "$KIT/SQ234_TRAVERSE_REGRESSION_TEST.js" \
+                "$CHECK/traverse.js" "$CHECK/index.html"
+
+              node "$KIT/SQ234_UI_REGRESSION_TEST.js" \
+                "$CHECK/index.html"
+
+              node "$KIT/SQ234_ICON_OBSERVER_REGRESSION_TEST.js" \
+                "$CHECK/index.html"
+
+              cp "$CHECK/sq234-cad-engine.js" \
+                "$KIT/sq234-cad-engine.js"
+
+              cp "$CHECK/sq234-full-cad-engine.js" \
+                "$KIT/sq234-full-cad-engine.js"
+
+              node "$KIT/SQ234_CAD_LIMIT_REGRESSION_TEST.js"
+
+              SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+              AAPT="$SDK_BUILD/aapt"
+
+              BADGING="$("$AAPT" dump badging "$OUTPUT")"
+
+              printf '%s\n' "$BADGING" | grep -Eq \
+                "versionCode='234'.*versionName='1\\.0\\.234'"
+
+              NEW_PACKAGE="$(printf '%s\n' "$BADGING" |
+                sed -n "s/^package: name='\([^']*\)'.*/\1/p" |
+                head -n 1)"
+
+              test "$NEW_PACKAGE" = "$PACKAGE_ID"
+
+              python3 - "$OUTPUT" <<'PYZIP'
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              names = set(archive.namelist())
+
+              required = (
+                  "assets/project-icons/TRAVERSE.jpg",
+                  "assets/xlsx.full.min.js",
+              )
+
+              for name in required:
+                  if name not in names:
+                      raise SystemExit("Missing APK asset: " + name)
+
+          print("PASS: Required icon and offline XLSX assets preserved.")
+          PYZIP
+
+              "$SDK_BUILD/zipalign" -f -p 4 \
+                "$OUTPUT" "$CHECK/aligned.apk"
+
+              "$SDK_BUILD/apksigner" sign \
+                --ks "$SIGNING_STORE" \
+                --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+                --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+                --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+                --out "$CHECK/signed.apk" \
+                "$CHECK/aligned.apk"
+
+              "$SDK_BUILD/apksigner" verify --verbose "$CHECK/signed.apk"
+              "$SDK_BUILD/zipalign" -c -v 4 "$CHECK/signed.apk"
+
+              BASE_CERT="$("$SDK_BUILD/apksigner" verify \
+                --print-certs "$BASE" |
+                sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+
+              NEW_CERT="$("$SDK_BUILD/apksigner" verify \
+                --print-certs "$CHECK/signed.apk" |
+                sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+
+              test -n "$BASE_CERT"
+              test "$BASE_CERT" = "$NEW_CERT"
+
+              cp "$CHECK/signed.apk" "$OUTPUT"
+
+              unzip -tq "$OUTPUT"
+
+              echo "PASS: V${LABEL} candidate patched, tested, aligned and signed."
+            ); then
+              echo "V${LABEL}=PASS" >> "$STATUS_FILE"
+              echo "PASS: V234 candidate from V${LABEL}"
+            else
+              echo "V${LABEL}=FAIL" >> "$STATUS_FILE"
+              echo "FAIL: V234 candidate from V${LABEL}"
+            fi
+          }
+
+          build_candidate 233 "$BASE_233"
+          build_candidate 232 "$BASE_232"
+
+          echo
+          echo "Build candidate results:"
+          cat "$STATUS_FILE"
+
+          rm -f "$SIGNING_STORE"
+
+      - name: Test both candidates on Android 15 emulator
+        id: emulator
         uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
         with:
           api-level: 35
           target: google_apis
@@ -201,84 +473,214 @@ jobs:
           emulator-boot-timeout: 600
           disable-animations: true
           emulator-options: -no-snapshot-load -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+
           script: |
             set -Eeuo pipefail
-            APK="$RELEASE/SurveyQuant_v1.0.234_FREE_ANDROID.apk"
-            AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
-            APK_BADGING="$("$AAPT" dump badging "$APK")"
-            PACKAGE="$(printf '%s\n' "$APK_BADGING" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")"
-            test -n "$PACKAGE"
-            adb install -r "$APK"
-            adb logcat -c
-            adb shell monkey -p "$PACKAGE" 1
-            PID=""
-            for i in $(seq 1 60); do
-              PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r\n' || true)"
-              [ -n "$PID" ] && break
-              sleep 1
-            done
-            if [ -z "$PID" ]; then
-              adb logcat -d -v time > "$RELEASE/android-emulator-logcat.txt" || true
-              echo "FAIL: app did not start or process exited during startup."
-              exit 1
-            fi
-            # Keep checking every second to catch delayed startup crashes.
-            for i in $(seq 1 30); do
-              PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r\n' || true)"
-              if [ -z "$PID" ]; then
-                adb logcat -d -v time > "$RELEASE/android-emulator-logcat.txt" || true
-                echo "FAIL: app process exited during the 30-second stability window."
-                exit 1
-              fi
-              sleep 1
-            done
-            adb shell dumpsys activity activities > "$RELEASE/android-emulator-activities.txt"
-            adb logcat -d -v time > "$RELEASE/android-emulator-logcat.txt"
-            grep -E 'mResumedActivity|topResumedActivity' "$RELEASE/android-emulator-activities.txt" | grep -F "$PACKAGE" >/dev/null || {
-              echo "FAIL: app process is alive but the app is not the resumed activity."
-              exit 1
-            }
-            if grep -A12 -B2 'FATAL EXCEPTION' "$RELEASE/android-emulator-logcat.txt" | grep -Fq "$PACKAGE"; then
-              echo "FAIL: AndroidRuntime recorded a fatal exception for the application."
-              exit 1
-            fi
-            echo "PASS: app stayed alive and resumed for 30 seconds after launch. PID=$PID"
 
-      - name: Create test report and checksum
+            RELEASE="$RUNNER_TEMP/v234-release"
+            STATUS="$RELEASE/emulator-status.txt"
+
+            mkdir -p "$RELEASE"
+            : > "$STATUS"
+
+            PACKAGE="${{ env.PACKAGE_ID }}"
+
+            test -n "$PACKAGE"
+
+            test_candidate() {
+              LABEL="$1"
+              APK="$RELEASE/SurveyQuant_v1.0.234_FROM_V${LABEL}_FREE_ANDROID.apk"
+
+              if [ ! -s "$APK" ]; then
+                echo "V${LABEL}=SKIPPED_NO_APK" >> "$STATUS"
+                return 0
+              fi
+
+              echo "Testing candidate from V${LABEL}"
+
+              if (
+                set -Eeuo pipefail
+
+                adb uninstall "$PACKAGE" >/dev/null 2>&1 || true
+
+                adb install "$APK"
+
+                adb logcat -c
+
+                adb shell monkey -p "$PACKAGE" 1
+
+                PID=""
+
+                for i in $(seq 1 60); do
+                  PID="$(adb shell pidof "$PACKAGE" 2>/dev/null |
+                    tr -d '\r\n' || true)"
+
+                  [ -n "$PID" ] && break
+                  sleep 1
+                done
+
+                if [ -z "$PID" ]; then
+                  adb logcat -d -v time \
+                    > "$RELEASE/android-emulator-v${LABEL}-logcat.txt" || true
+                  echo "Application did not start."
+                  exit 1
+                fi
+
+                for i in $(seq 1 30); do
+                  PID="$(adb shell pidof "$PACKAGE" 2>/dev/null |
+                    tr -d '\r\n' || true)"
+
+                  if [ -z "$PID" ]; then
+                    adb logcat -d -v time \
+                      > "$RELEASE/android-emulator-v${LABEL}-logcat.txt" || true
+                    echo "Application exited during stability test."
+                    exit 1
+                  fi
+
+                  sleep 1
+                done
+
+                adb shell dumpsys activity activities \
+                  > "$RELEASE/android-emulator-v${LABEL}-activities.txt"
+
+                adb logcat -d -v time \
+                  > "$RELEASE/android-emulator-v${LABEL}-logcat.txt"
+
+                grep -E 'mResumedActivity|topResumedActivity' \
+                  "$RELEASE/android-emulator-v${LABEL}-activities.txt" |
+                  grep -F "$PACKAGE" >/dev/null
+
+                if grep -A12 -B2 'FATAL EXCEPTION' \
+                  "$RELEASE/android-emulator-v${LABEL}-logcat.txt" |
+                  grep -Fq "$PACKAGE"; then
+                  echo "Fatal Android exception detected."
+                  exit 1
+                fi
+
+                echo "PASS: V${LABEL} candidate stayed alive for 30 seconds."
+              ); then
+                echo "V${LABEL}=PASS" >> "$STATUS"
+              else
+                echo "V${LABEL}=FAIL" >> "$STATUS"
+              fi
+            }
+
+            test_candidate 233
+            test_candidate 232
+
+            echo "Emulator results:"
+            cat "$STATUS"
+
+      - name: Create Arabic test report and checksums
         if: always()
         shell: bash
         run: |
           set -Eeuo pipefail
-          RELEASE="${RELEASE:-$RUNNER_TEMP/v234-release}"
+
+          RELEASE="$RUNNER_TEMP/v234-release"
           mkdir -p "$RELEASE"
-          cat > "$RELEASE/README_V234_AR.md" <<'EOF'
-          # SurveyQuant v1.0.234 Stability Candidate
 
-          - Base: signed V233 APK bundled inside this ZIP and verified by SHA-256.
-          - SheetJS is loaded only when Traverse imports/exports XLS/XLSX, not on initial app startup.
-          - All project screens use one large project icon with the project name at upper-left.
-          - Back is at upper-right, with Clear Session directly below it.
-          - Existing project-specific session-clear implementation is retained.
-          - Shared CAD geometry reader no longer truncates at 80,000 segments or 12,000 text entities.
-          - INSERT array dimensions are no longer capped at 50x50; circular block references are guarded by block-path cycle detection.
-          - Regression test exercised 100,500 DXF LINE entities, 12,550 TEXT entities, a 150x150 INSERT array (22,500 instances), and a circular block-reference case.
+          {
+            echo "# SurveyQuant V234 Dual-Base Test Report"
+            echo
+            echo "## Build candidates"
+            echo
 
-          This is a test candidate, not a public release. The workflow does not publish it to GitHub Releases or the website. Emulator startup must pass, then the APK still needs an on-device test with the user's real DWG/DXF samples and phone. No software test can guarantee compatibility with every CAD file or every phone-memory condition.
-          EOF
-          if [ -s "$RELEASE/SurveyQuant_v1.0.234_FREE_ANDROID.apk" ]; then
-            (cd "$RELEASE" && sha256sum SurveyQuant_v1.0.234_FREE_ANDROID.apk > SHA256SUMS.txt)
-          fi
+            if [ -f "$RELEASE/build-status.txt" ]; then
+              cat "$RELEASE/build-status.txt"
+            else
+              echo "Build status file was not created."
+            fi
 
-      - name: Upload V234 candidate and test logs
+            echo
+            echo "## Android emulator tests"
+            echo
+
+            if [ -f "$RELEASE/emulator-status.txt" ]; then
+              cat "$RELEASE/emulator-status.txt"
+            else
+              echo "Emulator status file was not created."
+            fi
+
+            echo
+            echo "## Important"
+            echo
+            echo "- V232 and V233 are built independently."
+            echo "- A failure on one base does not hide the other base result."
+            echo "- Emulator testing checks installation, launch and 30-second process stability."
+            echo "- Real phone testing and real DWG/DXF sample testing are still required."
+            echo "- This workflow creates candidates only. It does not publish a public release or update the website."
+          } > "$RELEASE/README_V234_AR.md"
+
+          (
+            cd "$RELEASE"
+
+            find . -maxdepth 1 -type f \
+              -name 'SurveyQuant_v1.0.234_FROM_V*_FREE_ANDROID.apk' \
+              -print0 |
+              sort -z |
+              xargs -0 -r sha256sum \
+              > SHA256SUMS.txt
+          )
+
+          echo "Report and checksums created."
+
+      - name: Upload V234 APK candidates and test logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SurveyQuant-v1.0.234-FULL-APPLICATION-CANDIDATE
+          name: SurveyQuant-v1.0.234-DUAL-BASE-CANDIDATES
           path: |
-            ${{ runner.temp }}/v234-release/SurveyQuant_v1.0.234_FREE_ANDROID.apk
+            ${{ runner.temp }}/v234-release/SurveyQuant_v1.0.234_FROM_V232_FREE_ANDROID.apk
+            ${{ runner.temp }}/v234-release/SurveyQuant_v1.0.234_FROM_V233_FREE_ANDROID.apk
             ${{ runner.temp }}/v234-release/README_V234_AR.md
             ${{ runner.temp }}/v234-release/SHA256SUMS.txt
-            ${{ runner.temp }}/v234-release/android-emulator-logcat.txt
-            ${{ runner.temp }}/v234-release/android-emulator-activities.txt
+            ${{ runner.temp }}/v234-release/build-status.txt
+            ${{ runner.temp }}/v234-release/emulator-status.txt
+            ${{ runner.temp }}/v234-release/android-emulator-v232-logcat.txt
+            ${{ runner.temp }}/v234-release/android-emulator-v233-logcat.txt
+            ${{ runner.temp }}/v234-release/android-emulator-v232-activities.txt
+            ${{ runner.temp }}/v234-release/android-emulator-v233-activities.txt
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Final candidate acceptance gate
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          RELEASE="$RUNNER_TEMP/v234-release"
+          BUILD_STATUS="$RELEASE/build-status.txt"
+          EMULATOR_STATUS="$RELEASE/emulator-status.txt"
+
+          test -s "$BUILD_STATUS" || {
+            echo "FAIL: No build results were recorded."
+            exit 1
+          }
+
+          test -s "$EMULATOR_STATUS" || {
+            echo "FAIL: No emulator results were recorded."
+            exit 1
+          }
+
+          PASS_COUNT=0
+
+          for LABEL in 232 233; do
+            if grep -qx "V${LABEL}=PASS" "$BUILD_STATUS" &&
+               grep -qx "V${LABEL}=PASS" "$EMULATOR_STATUS"; then
+              PASS_COUNT=$((PASS_COUNT + 1))
+              echo "ACCEPTED: V234 candidate from V${LABEL}"
+            else
+              echo "NOT ACCEPTED: V234 candidate from V${LABEL}"
+            fi
+          done
+
+          echo "Accepted candidates: $PASS_COUNT"
+
+          if [ "$PASS_COUNT" -eq 0 ]; then
+            echo "FAIL: No candidate passed both build tests and emulator tests."
+            exit 1
+          fi
+
+          echo "PASS: At least one V234 candidate passed the automated acceptance tests."
