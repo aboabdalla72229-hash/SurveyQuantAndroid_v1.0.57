@@ -1,3 +1,65 @@
+
+name: Build SurveyQuant v1.0.233 - FULL APK DWG and Traverse Fix
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "SQ233_PATCH_APK.py"
+      - "SQ233_RUNTIME_PATCH.js"
+      - "SQ233_REGRESSION_TEST.js"
+      - ".github/workflows/build-v233-large-dwg-traverse.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v233-full-application
+  cancel-in-progress: false
+
+jobs:
+  build_v233:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout complete application repository
+        uses: actions/checkout@v4
+
+      - name: Download the signed V232 full application APK
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.232-FULL-APPLICATION
+          repository: ${{ github.repository }}
+          run-id: 49287285529
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v232-base
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Install Android SDK build tools
         shell: bash
         run: |
@@ -50,10 +112,328 @@
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-          echo "Verifying Android SDK..."
-
           test -d "$SDK_ROOT/platform-tools"
           test -d "$SDK_ROOT/build-tools/35.0.0"
           test -d "$SDK_ROOT/platforms/android-35"
 
-          echo "Android SDK installation completed successfully."
+          echo "PASS: Android SDK installed."
+
+      - name: Validate V233 source files and V232 base APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          for file in \
+            SQ233_PATCH_APK.py \
+            SQ233_RUNTIME_PATCH.js \
+            SQ233_REGRESSION_TEST.js; do
+
+            if [ ! -s "$file" ]; then
+              echo "ERROR: Missing required file: $file"
+              exit 1
+            fi
+          done
+
+          BASE_DIR="$RUNNER_TEMP/v232-base"
+          BUILD_DIR="$RUNNER_TEMP/v233-build"
+          RELEASE_DIR="$RUNNER_TEMP/v233-release"
+
+          mkdir -p "$BUILD_DIR" "$RELEASE_DIR"
+
+          BASE_APK="$BASE_DIR/SurveyQuant_v1.0.232_FREE_ANDROID.apk"
+
+          if [ ! -s "$BASE_APK" ]; then
+            echo "ERROR: V232 base APK not found."
+            echo "Downloaded files:"
+            find "$BASE_DIR" -maxdepth 3 -type f -print
+            exit 1
+          fi
+
+          unzip -tq "$BASE_APK"
+
+          {
+            echo "BASE_APK=$BASE_APK"
+            echo "BUILD_DIR=$BUILD_DIR"
+            echo "RELEASE_DIR=$RELEASE_DIR"
+          } >> "$GITHUB_ENV"
+
+          echo "PASS: V232 base APK and V233 source files found."
+
+      - name: Check V233 Python and JavaScript source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          python3 -m py_compile SQ233_PATCH_APK.py
+
+          node --check SQ233_RUNTIME_PATCH.js
+          node --check SQ233_REGRESSION_TEST.js
+
+          grep -q "SQ233_RUNTIME_PATCH" SQ233_RUNTIME_PATCH.js
+          grep -q "SQ233_TRAVERSE_PROJECT_RETRY_INSERTION" SQ233_PATCH_APK.py
+
+          echo "PASS: V233 source syntax checks."
+
+      - name: Verify V232 base application identity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
+
+          BADGING="$("$AAPT" dump badging "$BASE_APK")"
+
+          printf '%s\n' "$BADGING" | head -n 1
+
+          printf '%s\n' "$BADGING" | grep -Eq \
+            "versionCode='232'.*versionName='1\\.0\\.232'" || {
+              echo "ERROR: Downloaded APK is not V232."
+              exit 1
+            }
+
+          unzip -l "$BASE_APK" | grep -E \
+            "assets/index.html|assets/xlsx.full.min.js|assets/project-icons/TRAVERSE.jpg"
+
+          echo "PASS: V232 base application verified."
+
+      - name: Patch V232 into the integrated V233 APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          python3 SQ233_PATCH_APK.py \
+            --input-apk "$BASE_APK" \
+            --output-apk "$RELEASE_DIR/SurveyQuant_v1.0.233_UNSIGNED.apk" \
+            --runtime-js SQ233_RUNTIME_PATCH.js
+
+          test -s "$RELEASE_DIR/SurveyQuant_v1.0.233_UNSIGNED.apk"
+
+          unzip -tq "$RELEASE_DIR/SurveyQuant_v1.0.233_UNSIGNED.apk"
+
+          echo "PASS: V233 APK patch completed."
+
+      - name: Run V233 regression tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          node SQ233_REGRESSION_TEST.js \
+            "$RELEASE_DIR/SurveyQuant_v1.0.233_UNSIGNED.apk"
+
+          echo "PASS: V233 regression tests."
+
+      - name: Verify APK contents and version
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          python3 - "$RELEASE_DIR/SurveyQuant_v1.0.233_UNSIGNED.apk" <<'PY'
+          import sys
+          import zipfile
+
+          apk = sys.argv[1]
+
+          with zipfile.ZipFile(apk, "r") as z:
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"APK ZIP integrity error: {bad}")
+
+              names = set(z.namelist())
+
+              required = [
+                  "AndroidManifest.xml",
+                  "assets/index.html",
+                  "assets/xlsx.full.min.js",
+                  "assets/project-icons/TRAVERSE.jpg",
+              ]
+
+              for item in required:
+                  if item not in names:
+                      raise SystemExit(f"Missing APK resource: {item}")
+
+              html = z.read("assets/index.html").decode("utf-8")
+
+              markers = [
+                  "SQ233_RUNTIME_PATCH",
+                  "sq233-runtime-hardening",
+                  "sq233-home-traverse",
+                  "traverseCard",
+                  "sq233ProjectInsertObserver",
+                  "SQ233_TRAVERSE_PROJECT_RETRY_INSERTION",
+              ]
+
+              for marker in markers:
+                  if marker not in html:
+                      raise SystemExit(f"Missing V233 HTML marker: {marker}")
+
+              print("PASS: APK resources and V233 integration markers verified.")
+          PY
+
+      - name: Align and sign the V233 APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          for secret_name in \
+            SURVEYQUANT_KEYSTORE_BASE64 \
+            SURVEYQUANT_KEYSTORE_PASSWORD \
+            SURVEYQUANT_KEY_ALIAS \
+            SURVEYQUANT_KEY_PASSWORD; do
+
+            if [ -z "${!secret_name:-}" ]; then
+              echo "ERROR: Missing GitHub Actions secret: $secret_name"
+              exit 1
+            fi
+          done
+
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+
+          UNSIGNED="$RELEASE_DIR/SurveyQuant_v1.0.233_UNSIGNED.apk"
+
+          ALIGNED="$RELEASE_DIR/SurveyQuant_v1.0.233_ALIGNED.apk"
+
+          FINAL="$RELEASE_DIR/SurveyQuant_v1.0.233_FREE_ANDROID.apk"
+
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" \
+            | base64 --decode > "$STORE"
+
+          test -s "$STORE"
+
+          "$SDK_BUILD/zipalign" \
+            -f -p 4 \
+            "$UNSIGNED" \
+            "$ALIGNED"
+
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" \
+            --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --out "$FINAL" \
+            "$ALIGNED"
+
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL"
+
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+
+          echo "PASS: APK aligned and signed."
+
+          rm -f "$ALIGNED" "$UNSIGNED" "$STORE"
+
+      - name: Verify V233 update compatibility with V232
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE_APK" \
+            | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' \
+            | head -n 1)"
+
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs \
+            "$RELEASE_DIR/SurveyQuant_v1.0.233_FREE_ANDROID.apk" \
+            | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' \
+            | head -n 1)"
+
+          if [ -z "$BASE_CERT" ] || [ "$BASE_CERT" != "$NEW_CERT" ]; then
+            echo "ERROR: V233 signing certificate differs from V232."
+            exit 1
+          fi
+
+          AAPT="$SDK_BUILD/aapt"
+
+          BASE_BADGING="$("$AAPT" dump badging "$BASE_APK")"
+
+          NEW_BADGING="$("$AAPT" dump badging \
+            "$RELEASE_DIR/SurveyQuant_v1.0.233_FREE_ANDROID.apk")"
+
+          BASE_PACKAGE="$(printf '%s\n' "$BASE_BADGING" \
+            | sed -n "s/^package: name='\([^']*\)'.*/\1/p" \
+            | head -n 1)"
+
+          NEW_PACKAGE="$(printf '%s\n' "$NEW_BADGING" \
+            | sed -n "s/^package: name='\([^']*\)'.*/\1/p" \
+            | head -n 1)"
+
+          if [ -z "$BASE_PACKAGE" ] || [ "$BASE_PACKAGE" != "$NEW_PACKAGE" ]; then
+            echo "ERROR: Android package ID changed."
+            exit 1
+          fi
+
+          printf '%s\n' "$NEW_BADGING" | grep -Eq \
+            "versionCode='233'.*versionName='1\\.0\\.233'" || {
+              echo "ERROR: APK manifest is not version 1.0.233."
+              exit 1
+            }
+
+          echo "PASS: V233 package ID and signing certificate match V232."
+          echo "PASS: V233 version code and version name verified."
+
+      - name: Prepare V233 release notes and checksum
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          cat > "$RELEASE_DIR/README_V233_AR.md" <<'EOF'
+          # SurveyQuant v1.0.233
+
+          ## إصلاحات التطبيق
+
+          - تحسين تشغيل مشروع الترافيرس وإعادة محاولة تسجيله عند تأخر تحميل عناصر الواجهة.
+          - إضافة مسار تنقل صريح لفتح مشروع الترافيرس من أيقونة القائمة.
+          - تحسين معالجة ملفات DWG الكبيرة داخل عامل معالجة مستقل.
+          - نقل بيانات الملفات إلى عامل المعالجة دون نسخ إضافي غير ضروري.
+          - إضافة مهلة معالجة متدرجة حسب حجم ملف DWG.
+          - إيقاف المعالجة برسالة واضحة عند تعذر تشغيل Web Worker بدل تجميد الواجهة.
+          - إضافة سجل تشخيص لأخطاء JavaScript.
+
+          ## التوافق والتحديث
+
+          تم استخدام APK V232 كأساس للبناء.
+          يتحقق مسار البناء من ثبات اسم حزمة Android وشهادة التوقيع.
+          تم تحديث رقم الإصدار إلى 1.0.233.
+
+          ## الاختبارات
+
+          يتضمن البناء اختبارات JavaScript وPython وفحص موارد APK
+          واختبارات الترافيرس ودمج CAD الاصطناعي بأحجام 15 و12 ميجابايت
+          وفحص محاذاة APK وتوقيعه.
+
+          ملاحظة: اختبارات CI لا تعادل اختبار ملفات DWG الأصلية على هاتف Android فعلي.
+          EOF
+
+          (
+            cd "$RELEASE_DIR"
+            sha256sum SurveyQuant_v1.0.233_FREE_ANDROID.apk > SHA256SUMS.txt
+          )
+
+          cat "$RELEASE_DIR/SHA256SUMS.txt"
+
+      - name: Publish V233 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.233
+          name: SurveyQuant v1.0.233 - Full Application
+          body_path: ${{ runner.temp }}/v233-release/README_V233_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/v233-release/SurveyQuant_v1.0.233_FREE_ANDROID.apk
+            ${{ runner.temp }}/v233-release/README_V233_AR.md
+            ${{ runner.temp }}/v233-release/SHA256SUMS.txt
+
+      - name: Upload the APK only as the main build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.233-FULL-APPLICATION
+          path: |
+            ${{ runner.temp }}/v233-release/SurveyQuant_v1.0.233_FREE_ANDROID.apk
+            ${{ runner.temp }}/v233-release/README_V233_AR.md
+            ${{ runner.temp }}/v233-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
