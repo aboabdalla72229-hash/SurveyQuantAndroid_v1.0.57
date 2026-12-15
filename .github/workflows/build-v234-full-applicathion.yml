@@ -802,6 +802,38 @@ jobs:
           fi
           grep -E 'primaryCpuAbi|secondaryCpuAbi|nativeLibraryDir' "$RELEASE/android-emulator-package-info.txt" | tee -a "$RELEASE/android-emulator-native-abi.txt"
 
+          # This is a clean-install startup test, not a runtime-permission UX test.
+          # The app requests CAMERA and POST_NOTIFICATIONS at first launch; Android 15
+          # can put GrantPermissionsActivity above MainActivity, making a valid app
+          # look like it failed the foreground check. Grant only permissions the APK
+          # explicitly declares, inside this disposable CI emulator.
+          : > "$RELEASE/android-emulator-permissions.txt"
+          for permission in android.permission.CAMERA android.permission.POST_NOTIFICATIONS; do
+            if grep -Fq "$permission" "$RELEASE/android-emulator-package-info.txt"; then
+              if ! adb shell pm grant "$PACKAGE" "$permission" >> "$RELEASE/android-emulator-permissions.txt" 2>&1; then
+                cat "$RELEASE/android-emulator-permissions.txt"
+                echo "FAIL: could not pre-grant declared runtime permission $permission in CI emulator."
+                echo 'V233=FAIL_EMULATOR_PERMISSION_SETUP' | tee -a "$STATUS"
+                exit 1
+              fi
+              echo "GRANTED: $permission" | tee -a "$RELEASE/android-emulator-permissions.txt"
+            else
+              echo "NOT_REQUESTED: $permission" | tee -a "$RELEASE/android-emulator-permissions.txt"
+            fi
+          done
+          adb shell dumpsys package "$PACKAGE" > "$RELEASE/android-emulator-package-info.txt"
+          for permission in android.permission.CAMERA android.permission.POST_NOTIFICATIONS; do
+            if grep -Fq "GRANTED: $permission" "$RELEASE/android-emulator-permissions.txt"; then
+              if ! grep -Fq "$permission: granted=true" "$RELEASE/android-emulator-package-info.txt"; then
+                echo "FAIL: runtime permission was not confirmed as granted: $permission"
+                grep -A 12 'runtime permissions:' "$RELEASE/android-emulator-package-info.txt" || true
+                echo 'V233=FAIL_EMULATOR_PERMISSION_VERIFY' | tee -a "$STATUS"
+                exit 1
+              fi
+            fi
+          done
+          echo 'PASS: all APK-declared startup runtime permissions are granted in the CI emulator.' | tee -a "$RELEASE/android-emulator-permissions.txt"
+
           # A fresh package install can trigger a first-run Google Play services
           # Chimera/module scan. Let that restart finish before MainActivity binds
           # to the remote FontsProvider; otherwise Android may kill the client app
@@ -904,9 +936,23 @@ jobs:
             exit 1
           fi
 
-          if ! grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' \
-            "$RELEASE/android-emulator-v233-activities.txt" | grep -F "$PACKAGE" >/dev/null; then
-            echo 'FAIL: SurveyQuant is not the resumed activity.'
+          # Poll briefly for the exact foreground record. A permission controller
+          # activity must not be mistaken for MainActivity, and a transient task
+          # transition immediately after launch must not cause a false rejection.
+          FOREGROUND=0
+          for i in $(seq 1 15); do
+            adb shell dumpsys activity activities > "$RELEASE/android-emulator-v233-activities.txt"
+            if grep -E 'topResumedActivity=ActivityRecord|ResumedActivity: ActivityRecord' \
+              "$RELEASE/android-emulator-v233-activities.txt" | grep -F "$PACKAGE/.MainActivity" >/dev/null; then
+              FOREGROUND=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$FOREGROUND" -ne 1 ]; then
+            echo 'FAIL: MainActivity is not the top-resumed activity after runtime permissions were pre-granted.'
+            grep -E 'topResumedActivity=|ResumedActivity:|mFocusedApp=' \
+              "$RELEASE/android-emulator-v233-activities.txt" | head -20 || true
             echo 'V233=FAIL_NOT_FOREGROUND' | tee -a "$STATUS"
             exit 1
           fi
@@ -993,6 +1039,7 @@ jobs:
             echo '- Verifies both classes.dex and classes2.dex against the repaired V231 DEX files.'
             echo '- Runs Traverse, UI, CAD-limit and icon-observer regression tests.'
             echo '- Uses Android 15 API 35 x86_64 Google APIs with ARM native-bridge preflight; records APK/device ABIs and validates installed primaryCpuAbi.'
+            echo '- Grants only the APK-declared CAMERA and POST_NOTIFICATIONS runtime permissions inside the disposable CI emulator before launch, then verifies MainActivity is top-resumed.'
             echo '- Waits for the first-run Google Play services module scan to settle after package installation before starting MainActivity; retains prelaunch logs and classifies FontsProvider termination.'
             echo '- Enables KVM hardware acceleration; launches MainActivity directly and requires 45-second process stability plus foreground activity.'
             echo '- Does not publish a GitHub Release or update the website.'
@@ -1025,6 +1072,7 @@ jobs:
             ${{ runner.temp }}/v234-release/android-emulator-package-info.txt
             ${{ runner.temp }}/v234-release/android-emulator-gms-warmup.txt
             ${{ runner.temp }}/v234-release/android-emulator-prelaunch-logcat.txt
+            ${{ runner.temp }}/v234-release/android-emulator-permissions.txt
           if-no-files-found: warn
           retention-days: 30
 
