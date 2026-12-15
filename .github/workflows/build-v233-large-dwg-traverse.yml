@@ -256,10 +256,11 @@ jobs:
               markers = [
                   "SQ233_RUNTIME_PATCH",
                   "sq233-runtime-hardening",
-                  "sq233-home-traverse",
-                  "traverseCard",
+                  "'sq232-home-traverse':'traverseCard'",
+                  "'traverseCard':'traverse'",
                   "sq233ProjectInsertObserver",
-                  "SQ233_TRAVERSE_PROJECT_RETRY_INSERTION",
+                  "sq233ProjectInsertTimer",
+                  "SQ233_TRAVERSE_PROJECT_RETRY_INSERTION_BOWDITCH_LEVEL_BY_LAYER",
               ]
 
               for marker in markers:
