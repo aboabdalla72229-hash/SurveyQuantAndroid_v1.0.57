@@ -50,53 +50,56 @@ jobs:
           done
           echo 'PASS: V237 package extracted; all build, runtime, test and emulator files are present.'
 
-      - name: Harden emulator checks and handle first-run permissions
+      - name: Prepare emulator permissions and failure-safe diagnostics
         shell: bash
         run: |
           set -Eeuo pipefail
           python3 - <<'PYCODE'
           from pathlib import Path
-          p = Path('.github/scripts/sq237-emulator-test.sh')
-          lines = p.read_text(encoding='utf-8').splitlines()
-          pid_indexes = [i for i, line in enumerate(lines) if line.lstrip().startswith('PID="$(adb shell pidof')]
-          after_indexes = [i for i, line in enumerate(lines) if line.lstrip().startswith('PID_AFTER="$(adb shell pidof')]
-          if len(pid_indexes) != 1 or len(after_indexes) != 1:
-              raise SystemExit('ERROR: expected exactly one PID poll and one final PID check.')
-          for i in pid_indexes + after_indexes:
-              if not lines[i].endswith(')"'):
-                  raise SystemExit('ERROR: unexpected PID command format; refusing to rewrite.')
-              lines[i] = lines[i][:-2] + ' || true)"'
 
-          # First-run V236 launch currently opens Android's runtime-permission dialog.
-          # On adb install -r, that pending dialog can outlive the replaced Activity
-          # and block the V237 foreground check. Patch by the script's explicit launch
-          # labels rather than assuming how many times a helper function contains monkey.
-          v236_launch = [i for i, line in enumerate(lines) if 'LAUNCH V236 BASE' in line]
-          v237_launch = [i for i, line in enumerate(lines) if 'LAUNCH V237 AFTER UPDATE' in line]
-          if len(v236_launch) != 1 or len(v237_launch) != 1 or v236_launch[0] >= v237_launch[0]:
-              raise SystemExit('ERROR: expected one ordered V236 and V237 launch marker in emulator script.')
-          if not any('SQ237_PREGRANT_RUNTIME_PERMISSIONS' in line for line in lines):
-              grant_block = [
-                  'echo "SQ237_PREGRANT_RUNTIME_PERMISSIONS"',
-                  'adb shell pm grant "$PACKAGE_ID" android.permission.CAMERA',
-                  'adb shell pm grant "$PACKAGE_ID" android.permission.POST_NOTIFICATIONS',
-                  'adb shell dumpsys package "$PACKAGE_ID" > "$RELEASE_DIR/runtime-permissions-v237.txt"',
-                  'grep -Fq "android.permission.CAMERA: granted=true" "$RELEASE_DIR/runtime-permissions-v237.txt"',
-                  'grep -Fq "android.permission.POST_NOTIFICATIONS: granted=true" "$RELEASE_DIR/runtime-permissions-v237.txt"',
-              ]
-              lines[v236_launch[0]:v236_launch[0]] = grant_block
-              v237_launch = [i for i, line in enumerate(lines) if 'LAUNCH V237 AFTER UPDATE' in line]
-              lines[v237_launch[0]:v237_launch[0]] = [
-                  'echo "SQ237_FORCE_STOP_BEFORE_V237_LAUNCH"',
-                  'adb shell am force-stop "$PACKAGE_ID"',
-              ]
+          path = Path('.github/scripts/sq237-emulator-test.sh')
+          lines = path.read_text(encoding='utf-8').splitlines()
+
+          # Make absent processes a normal poll result, not a shell-exit trigger.
+          for variable in ('PID', 'PID_AFTER'):
+              indexes = [i for i, line in enumerate(lines)
+                         if line.lstrip().startswith(f'{variable}="$(adb shell pidof')]
+              if len(indexes) != 1:
+                  raise SystemExit(f'ERROR: expected exactly one {variable} process poll; found {len(indexes)}.')
+              i = indexes[0]
+              if not lines[i].endswith(')"'):
+                  raise SystemExit(f'ERROR: unexpected {variable} assignment; no rewrite performed.')
+              if '|| true' not in lines[i]:
+                  lines[i] = lines[i][:-2] + ' || true)"'
+
+          source = '\n'.join(lines) + '\n'
+
+          # The real script installs V236, reads BASE_UID, then launches it with
+          # monkey. There are no LAUNCH V236 BASE / LAUNCH V237 markers.
+          anchor = '[ -n "$BASE_UID" ] || { echo \'FAIL: V236 package UID could not be read after base install.\'; exit 1; }\n'
+          if 'SQ237_PREGRANT_RUNTIME_PERMISSIONS' not in source:
+              if source.count(anchor) != 1:
+                  raise SystemExit('ERROR: expected one exact V236 post-install UID-check anchor.')
+              permission_block = '''
+          # Grant only the two runtime permissions that the APK itself declares,
+          # before its first launch, so Android cannot leave a permission dialog open
+          # across the adb install -r replacement.
+          echo 'SQ237_PREGRANT_RUNTIME_PERMISSIONS'
+          adb shell pm grant "$PACKAGE_ID" android.permission.CAMERA
+          adb shell pm grant "$PACKAGE_ID" android.permission.POST_NOTIFICATIONS
+          adb shell dumpsys package "$PACKAGE_ID" | tr -d '\\r' > "$RELEASE_DIR/runtime-permissions-v237.txt"
+          grep -Fq 'android.permission.CAMERA: granted=true' "$RELEASE_DIR/runtime-permissions-v237.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS: granted=true' "$RELEASE_DIR/runtime-permissions-v237.txt"
+          echo 'PASS: CAMERA and POST_NOTIFICATIONS granted before first launch.'
+          '''
+              source = source.replace(anchor, anchor + permission_block, 1)
           else:
-              raise SystemExit('ERROR: runtime permission pre-grant marker already exists; unexpected duplicate patch state.')
-          s = '\n'.join(lines) + '\n'
-          marker = 'mkdir -p "$RELEASE_DIR"\n'
+              raise SystemExit('ERROR: permission pre-grant already exists in pristine package script.')
+
+          # Always save Android state and Logcat on both success and failure.
+          trap_marker = 'mkdir -p "$RELEASE_DIR"\n'
           diagnostic_trap = '''mkdir -p "$RELEASE_DIR"
 
-          # Preserve Android evidence even when a strict shell assertion fails.
           collect_sq237_diagnostics() {
             local rc=$?
             set +e
@@ -115,15 +118,18 @@ jobs:
           }
           trap collect_sq237_diagnostics EXIT
           '''
-          if marker not in s:
-              raise SystemExit('ERROR: emulator diagnostic insertion point was not found.')
-          s = s.replace(marker, diagnostic_trap, 1)
-          p.write_text(s, encoding='utf-8')
+          if 'trap collect_sq237_diagnostics EXIT' not in source:
+              if source.count(trap_marker) != 1:
+                  raise SystemExit('ERROR: expected one RELEASE_DIR initialization anchor.')
+              source = source.replace(trap_marker, diagnostic_trap, 1)
+
+          path.write_text(source, encoding='utf-8')
           PYCODE
           bash -n .github/scripts/sq237-emulator-test.sh
-          grep -q 'trap collect_sq237_diagnostics EXIT' .github/scripts/sq237-emulator-test.sh
-          grep -q 'logcat-v237.txt' .github/scripts/sq237-emulator-test.sh
-          echo 'PASS: emulator test now keeps full Android diagnostics even when the process check fails.'
+          grep -Fq 'SQ237_PREGRANT_RUNTIME_PERMISSIONS' .github/scripts/sq237-emulator-test.sh
+          grep -Fq 'trap collect_sq237_diagnostics EXIT' .github/scripts/sq237-emulator-test.sh
+          grep -Fq 'android.permission.CAMERA: granted=true' .github/scripts/sq237-emulator-test.sh
+          echo 'PASS: V236 permissions are granted before first launch; diagnostics survive any emulator failure.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
