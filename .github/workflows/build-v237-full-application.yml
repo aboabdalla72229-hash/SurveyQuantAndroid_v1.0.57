@@ -50,7 +50,7 @@ jobs:
           done
           echo 'PASS: V237 package extracted; all build, runtime, test and emulator files are present.'
 
-      - name: Harden emulator failure diagnostics
+      - name: Harden emulator checks and handle first-run permissions
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -66,6 +66,32 @@ jobs:
               if not lines[i].endswith(')"'):
                   raise SystemExit('ERROR: unexpected PID command format; refusing to rewrite.')
               lines[i] = lines[i][:-2] + ' || true)"'
+
+          # First-run V236 launch currently opens Android's runtime-permission dialog.
+          # On adb install -r, that pending dialog can outlive the replaced Activity
+          # and block the V237 foreground check. Patch by the script's explicit launch
+          # labels rather than assuming how many times a helper function contains monkey.
+          v236_launch = [i for i, line in enumerate(lines) if 'LAUNCH V236 BASE' in line]
+          v237_launch = [i for i, line in enumerate(lines) if 'LAUNCH V237 AFTER UPDATE' in line]
+          if len(v236_launch) != 1 or len(v237_launch) != 1 or v236_launch[0] >= v237_launch[0]:
+              raise SystemExit('ERROR: expected one ordered V236 and V237 launch marker in emulator script.')
+          if not any('SQ237_PREGRANT_RUNTIME_PERMISSIONS' in line for line in lines):
+              grant_block = [
+                  'echo "SQ237_PREGRANT_RUNTIME_PERMISSIONS"',
+                  'adb shell pm grant "$PACKAGE_ID" android.permission.CAMERA',
+                  'adb shell pm grant "$PACKAGE_ID" android.permission.POST_NOTIFICATIONS',
+                  'adb shell dumpsys package "$PACKAGE_ID" > "$RELEASE_DIR/runtime-permissions-v237.txt"',
+                  'grep -Fq "android.permission.CAMERA: granted=true" "$RELEASE_DIR/runtime-permissions-v237.txt"',
+                  'grep -Fq "android.permission.POST_NOTIFICATIONS: granted=true" "$RELEASE_DIR/runtime-permissions-v237.txt"',
+              ]
+              lines[v236_launch[0]:v236_launch[0]] = grant_block
+              v237_launch = [i for i, line in enumerate(lines) if 'LAUNCH V237 AFTER UPDATE' in line]
+              lines[v237_launch[0]:v237_launch[0]] = [
+                  'echo "SQ237_FORCE_STOP_BEFORE_V237_LAUNCH"',
+                  'adb shell am force-stop "$PACKAGE_ID"',
+              ]
+          else:
+              raise SystemExit('ERROR: runtime permission pre-grant marker already exists; unexpected duplicate patch state.')
           s = '\n'.join(lines) + '\n'
           marker = 'mkdir -p "$RELEASE_DIR"\n'
           diagnostic_trap = '''mkdir -p "$RELEASE_DIR"
@@ -306,6 +332,7 @@ jobs:
             echo '- Project icons are enlarged; Project 2 is labeled LEVEL BY LAYER.'
             echo '- Legacy content is covered until the page load and project decorators finish, avoiding the old-screen flash.'
             echo '- Automated regression checks cover AC1009 and AC1027 reference drawings and same-version/future-version update logic.'
+            echo '- Emulator grants only the app-declared CAMERA and POST_NOTIFICATIONS runtime permissions before first launch, then verifies V236-to-V237 in-place update.'
             echo '- Android 15 emulator test must install V236 first, replace it with V237 using adb install -r, and keep V237 alive.'
             echo
             echo '## In-place update emulator result'
@@ -338,6 +365,7 @@ jobs:
             ${{ runner.temp }}/v237-release/activity-top-v237.txt
             ${{ runner.temp }}/v237-release/windows-v237.txt
             ${{ runner.temp }}/v237-release/package-after-update.txt
+            ${{ runner.temp }}/v237-release/runtime-permissions-v237.txt
             ${{ runner.temp }}/v237-release/getprop-v237.txt
             ${{ runner.temp }}/v237-release/data-preservation.txt
             ${{ runner.temp }}/v237-release/v237-badging.txt
