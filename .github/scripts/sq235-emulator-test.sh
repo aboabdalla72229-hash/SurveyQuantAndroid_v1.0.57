@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SurveyQuant V235 Android emulator acceptance test.
-# This file must be executed as one Bash process by android-emulator-runner.
+# Run this as one Bash process from android-emulator-runner.
 set -Eeuo pipefail
 
 RUNNER_TEMP_DIR="${1:?Usage: sq235-emulator-test.sh <runner-temp-directory>}"
@@ -49,8 +49,8 @@ fi
 [[ -n "$AAPT" && -x "$AAPT" ]] || fail FAIL_AAPT_NOT_FOUND "Android aapt tool was not found."
 
 "$AAPT" dump badging "$APK" > "$RELEASE_DIR/v235-emulator-badging.txt"
-PACKAGE="$(sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" "$RELEASE_DIR/v235-emulator-badging.txt" | head -n 1)"
-ACTIVITY="$(sed -n "s/^launchable-activity: name='\\([^']*\\)'.*/\\1/p" "$RELEASE_DIR/v235-emulator-badging.txt" | head -n 1)"
+PACKAGE="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" "$RELEASE_DIR/v235-emulator-badging.txt" | head -n 1)"
+ACTIVITY="$(sed -n "s/^launchable-activity: name='\([^']*\)'.*/\1/p" "$RELEASE_DIR/v235-emulator-badging.txt" | head -n 1)"
 [[ -n "$PACKAGE" ]] || fail FAIL_PACKAGE_ID_MISSING "Could not extract Android package ID from APK."
 [[ -n "$ACTIVITY" ]] || fail FAIL_LAUNCH_ACTIVITY_MISSING "Could not extract launch activity from APK."
 
@@ -118,9 +118,20 @@ adb shell dumpsys activity activities > "$RELEASE_DIR/activities.txt"
 adb logcat -d -v time > "$RELEASE_DIR/logcat.txt"
 adb logcat --pid="$PID" -d -v time > "$RELEASE_DIR/app-logcat.txt" 2>/dev/null || true
 
-grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' "$RELEASE_DIR/activities.txt" \
-  | grep -F "$PACKAGE/$ACTIVITY" >/dev/null \
-  || fail FAIL_MAINACTIVITY_NOT_FOREGROUND "Main activity was not resumed in the foreground."
+# Android may shorten a fully qualified component in dumpsys.
+# Example: com.surveyquant.app/com.surveyquant.app.MainActivity
+# is commonly printed as: com.surveyquant.app/.MainActivity
+RESUMED_LINES="$(grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' "$RELEASE_DIR/activities.txt" || true)"
+ACTIVITY_SIMPLE="${ACTIVITY##*.}"
+
+if ! printf '%s\n' "$RESUMED_LINES" \
+  | grep -F "$PACKAGE" \
+  | grep -F "$ACTIVITY_SIMPLE" >/dev/null; then
+  printf '%s\n' "$RESUMED_LINES" > "$RELEASE_DIR/resumed-activity-check.txt"
+  fail FAIL_MAINACTIVITY_NOT_FOREGROUND "Main activity was not resumed in the foreground."
+fi
+printf '%s\n' "$RESUMED_LINES" > "$RELEASE_DIR/resumed-activity-check.txt"
+echo "PASS: foreground activity matches $PACKAGE / $ACTIVITY_SIMPLE."
 
 if grep -E 'FATAL EXCEPTION|Fatal signal|Force finishing activity|Fatal Exception|ANR in ' \
   "$RELEASE_DIR/app-logcat.txt" >/dev/null; then
