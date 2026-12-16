@@ -1,0 +1,322 @@
+name: Build SurveyQuant v1.0.237 - Projection + UI + In-Place Update
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SQ237_FULL_PATCH_PACKAGE.zip"
+      - ".github/workflows/build-v237-full-application.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v237-full-application
+  cancel-in-progress: false
+
+jobs:
+  build-test-release-v237:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout project source
+        uses: actions/checkout@v4
+
+      - name: Extract and validate the V237 full patch package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/SQ237_FULL_PATCH_PACKAGE.zip"
+          test -s "$PACKAGE" || { echo 'ERROR: SQ237_FULL_PATCH_PACKAGE.zip is missing.'; exit 1; }
+          unzip -tq "$PACKAGE"
+          unzip -q -o "$PACKAGE" -d "$GITHUB_WORKSPACE"
+          for required in \
+            SQ236_SELF_UPDATE_FIX.py \
+            SQ237_RUNTIME_PATCH.js \
+            SQ237_PATCH_APK.py \
+            SQ237_PROJECTION_REGRESSION_TEST.js \
+            SQ237_UPDATE_GUARD_TEST.js \
+            .github/scripts/sq237-emulator-test.sh
+          do
+            test -s "$GITHUB_WORKSPACE/$required" || { echo "ERROR: package entry missing: $required"; exit 1; }
+          done
+          echo 'PASS: V237 package extracted; all build, runtime, test and emulator files are present.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/35.0.0"
+          } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download the accepted V236 base APK
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.236-SELF-UPDATE-FULL-BOARD-PROJECTION-CANDIDATE
+          repository: ${{ github.repository }}
+          run-id: 49809859825
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v236-base
+
+      - name: Verify the pinned V236 base
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$(find "$RUNNER_TEMP/v236-base" -type f -name 'SurveyQuant_v1.0.236_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE" || { find "$RUNNER_TEMP/v236-base" -maxdepth 3 -type f -print; exit 1; }
+          unzip -tq "$BASE"
+          echo 'f68d4c1cf73d2bf863d19a5c4211b5b499f08af6ca9cf174541bdbc5ae050682  '"$BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/v236-badging.txt"
+          grep -Eq "versionCode='236'.*versionName='1\\.0\\.236'" "$RUNNER_TEMP/v236-badging.txt"
+          PACKAGE="$(sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" "$RUNNER_TEMP/v236-badging.txt" | head -n 1)"
+          MIN_SDK="$(sed -n "s/^sdkVersion:'\\([^']*\\)'.*/\\1/p" "$RUNNER_TEMP/v236-badging.txt" | head -n 1)"
+          test "$PACKAGE" = "com.surveyquant.app"
+          test "$MIN_SDK" = "21"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE"
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test -n "$BASE_CERT"
+          mkdir -p "$RUNNER_TEMP/v237-build" "$RUNNER_TEMP/v237-release"
+          {
+            echo "BASE_APK=$BASE"
+            echo "BASE_PACKAGE=$PACKAGE"
+            echo "BASE_MIN_SDK=$MIN_SDK"
+            echo "BASE_CERT=$BASE_CERT"
+            echo "BUILD_DIR=$RUNNER_TEMP/v237-build"
+            echo "RELEASE_DIR=$RUNNER_TEMP/v237-release"
+          } >> "$GITHUB_ENV"
+          echo 'PASS: official V236 base package, minSdk and signer verified.'
+
+      - name: Patch V236 with V237 projection and interface fixes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile SQ236_SELF_UPDATE_FIX.py SQ237_PATCH_APK.py
+          python3 SQ237_PATCH_APK.py \
+            --input-apk "$BASE_APK" \
+            --output-apk "$BUILD_DIR/SurveyQuant_v1.0.237_UNSIGNED.apk" \
+            --runtime-patch SQ237_RUNTIME_PATCH.js
+          test -s "$BUILD_DIR/SurveyQuant_v1.0.237_UNSIGNED.apk"
+          unzip -tq "$BUILD_DIR/SurveyQuant_v1.0.237_UNSIGNED.apk"
+          python3 - "$BUILD_DIR/SurveyQuant_v1.0.237_UNSIGNED.apk" "$BUILD_DIR/index.html" "$BUILD_DIR/sq-cad-merge-worker.js" <<'PY'
+          import sys, zipfile
+          apk, html, worker = sys.argv[1:]
+          with zipfile.ZipFile(apk) as z:
+              for name, path in [('assets/index.html', html), ('assets/sq-cad-merge-worker.js', worker)]:
+                  with open(path, 'wb') as f:
+                      f.write(z.read(name))
+          PY
+          node --check SQ237_PROJECTION_REGRESSION_TEST.js
+          node --check SQ237_UPDATE_GUARD_TEST.js
+          node --check "$BUILD_DIR/sq-cad-merge-worker.js"
+          node SQ237_PROJECTION_REGRESSION_TEST.js "$BUILD_DIR/index.html" | tee "$BUILD_DIR/projection-regression-test.log"
+          node SQ237_UPDATE_GUARD_TEST.js "$BUILD_DIR/index.html" | tee "$BUILD_DIR/update-guard-test.log"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$BUILD_DIR/SurveyQuant_v1.0.237_UNSIGNED.apk" > "$BUILD_DIR/v237-badging.txt"
+          grep -Eq "versionCode='237'.*versionName='1\\.0\\.237'" "$BUILD_DIR/v237-badging.txt"
+          PACKAGE="$(sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" "$BUILD_DIR/v237-badging.txt" | head -n 1)"
+          MIN_SDK="$(sed -n "s/^sdkVersion:'\\([^']*\\)'.*/\\1/p" "$BUILD_DIR/v237-badging.txt" | head -n 1)"
+          test "$PACKAGE" = "$BASE_PACKAGE"
+          test "$MIN_SDK" = "$BASE_MIN_SDK"
+          grep -q 'CURRENT_VERSION_CODE = 1000237' "$BUILD_DIR/index.html"
+          echo 'PASS: V237 manifest, package ID, minSdk, projection regression and update-guard tests passed.'
+
+      - name: Align, sign and verify V237 with the existing release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$BUILD_DIR/SurveyQuant_v1.0.237_ALIGNED.apk"
+          FINAL="$RELEASE_DIR/SurveyQuant_v1.0.237_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$BUILD_DIR/SurveyQuant_v1.0.237_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --out "$FINAL" "$ALIGNED"
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test -n "$NEW_CERT"
+          test "$NEW_CERT" = "$BASE_CERT" || { echo 'FAIL: release signing certificate changed; update install would be rejected.'; exit 1; }
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RELEASE_DIR/v237-badging.txt"
+          grep -Eq "versionCode='237'.*versionName='1\\.0\\.237'" "$RELEASE_DIR/v237-badging.txt"
+          unzip -tq "$FINAL"
+          cp "$BUILD_DIR/index.html" "$RELEASE_DIR/embedded-index.html"
+          cp "$BUILD_DIR/sq-cad-merge-worker.js" "$RELEASE_DIR/embedded-sq-cad-merge-worker.js"
+          cp "$BUILD_DIR/projection-regression-test.log" "$RELEASE_DIR/projection-regression-test.log"
+          cp "$BUILD_DIR/update-guard-test.log" "$RELEASE_DIR/update-guard-test.log"
+          cp "$BASE_APK" "$RUNNER_TEMP/v236-base-for-emulator.apk"
+          rm -f "$ALIGNED" "$BUILD_DIR/SurveyQuant_v1.0.237_UNSIGNED.apk" "$STORE"
+          echo 'PASS: V237 APK is aligned, signed, and has exactly the same signer as V236.'
+
+      - name: Enable KVM hardware acceleration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/kvm || { echo 'ERROR: /dev/kvm is unavailable.'; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo chmod 0666 /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+          echo 'PASS: KVM read/write access confirmed.'
+
+      - name: Test update installation V236 -> V237 on Android 15
+        id: emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          script: bash .github/scripts/sq237-emulator-test.sh "$RUNNER_TEMP/v236-base-for-emulator.apk" "$RELEASE_DIR/SurveyQuant_v1.0.237_FREE_ANDROID.apk" "$RELEASE_DIR"
+
+      - name: Record emulator result
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/v237-release"
+          STATUS="$RUNNER_TEMP/v237-release/emulator-status.txt"
+          if [ ! -s "$STATUS" ]; then
+            if [ "${{ steps.emulator.outcome }}" = "failure" ]; then
+              echo 'V237=FAIL_EMULATOR_OR_IN_PLACE_UPDATE' > "$STATUS"
+            else
+              echo 'V237=NOT_RUN' > "$STATUS"
+            fi
+          fi
+
+      - name: Create Arabic report and SHA-256
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE="$RUNNER_TEMP/v237-release"
+          if [ -s "$RELEASE/SurveyQuant_v1.0.237_FREE_ANDROID.apk" ]; then
+            (cd "$RELEASE" && sha256sum SurveyQuant_v1.0.237_FREE_ANDROID.apk > SHA256SUMS.txt)
+          fi
+          {
+            echo '# SurveyQuant v1.0.237 - Projection + UI + In-Place Update'
+            echo
+            echo '- Built from the accepted V236 APK. The package ID, minSdk and release signing certificate are preserved.'
+            echo '- Project 7 now reads and validates the complete reference DXF stream before adding point details.'
+            echo '- The original reference ENTITIES section is verified byte-for-byte in the merged output; incomplete outputs are rejected.'
+            echo '- A preview is generated from the same converted DXF used by the merge, when the file size permits safe rendering.'
+            echo '- Project icons are enlarged; Project 2 is labeled LEVEL BY LAYER.'
+            echo '- Legacy content is covered until the page load and project decorators finish, avoiding the old-screen flash.'
+            echo '- Automated regression checks cover AC1009 and AC1027 reference drawings and same-version/future-version update logic.'
+            echo '- Android 15 emulator test must install V236 first, replace it with V237 using adb install -r, and keep V237 alive.'
+            echo
+            echo '## In-place update emulator result'
+            cat "$RELEASE/emulator-status.txt" 2>/dev/null || echo 'Not run.'
+            echo
+            echo '## Device note'
+            echo 'A real DWG from the user site still needs field confirmation on the target phone; the emulator and fixture tests do not replace that real-file check.'
+          } > "$RELEASE/README_V237_AR.md"
+
+      - name: Upload V237 APK and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.237-PROJECTION-UI-INPLACE-UPDATE
+          path: |
+            ${{ runner.temp }}/v237-release/SurveyQuant_v1.0.237_FREE_ANDROID.apk
+            ${{ runner.temp }}/v237-release/README_V237_AR.md
+            ${{ runner.temp }}/v237-release/SHA256SUMS.txt
+            ${{ runner.temp }}/v237-release/emulator-status.txt
+            ${{ runner.temp }}/v237-release/install-v236.txt
+            ${{ runner.temp }}/v237-release/install-v237-over-v236.txt
+            ${{ runner.temp }}/v237-release/launch-v236-before-update.txt
+            ${{ runner.temp }}/v237-release/launch-v237-after-update.txt
+            ${{ runner.temp }}/v237-release/activities-v237.txt
+            ${{ runner.temp }}/v237-release/logcat-v237.txt
+            ${{ runner.temp }}/v237-release/data-preservation.txt
+            ${{ runner.temp }}/v237-release/v237-badging.txt
+            ${{ runner.temp }}/v237-release/embedded-index.html
+            ${{ runner.temp }}/v237-release/embedded-sq-cad-merge-worker.js
+            ${{ runner.temp }}/v237-release/projection-regression-test.log
+            ${{ runner.temp }}/v237-release/update-guard-test.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Final V237 acceptance gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE="$RUNNER_TEMP/v237-release"
+          test -s "$RELEASE/SurveyQuant_v1.0.237_FREE_ANDROID.apk"
+          grep -qx 'V237=PASS' "$RELEASE/emulator-status.txt" || { cat "$RELEASE/emulator-status.txt"; echo 'NOT ACCEPTED: V237 in-place update/emulator test did not pass.'; exit 1; }
+          grep -q 'AC1009 reference ENTITIES preserved exactly' "$RELEASE/projection-regression-test.log"
+          grep -q 'AC1027 reference ENTITIES preserved exactly' "$RELEASE/projection-regression-test.log"
+          grep -q 'V237 does not request itself' "$RELEASE/update-guard-test.log"
+          grep -q 'versionCode=.237' "$RELEASE/v237-badging.txt"
+          echo 'ACCEPTED: V237 projection, UI/version, signature, in-place update and Android 15 foreground gates passed.'
+
+      - name: Publish V237 release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.237
+          name: SurveyQuant v1.0.237 - Full Reference Projection + UI + Smooth Update
+          body_path: ${{ runner.temp }}/v237-release/README_V237_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            ${{ runner.temp }}/v237-release/SurveyQuant_v1.0.237_FREE_ANDROID.apk
+            ${{ runner.temp }}/v237-release/README_V237_AR.md
+            ${{ runner.temp }}/v237-release/SHA256SUMS.txt
