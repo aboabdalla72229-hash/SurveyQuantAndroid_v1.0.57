@@ -327,21 +327,44 @@ jobs:
 
           echo "PASS: V235 signed and verified."
 
-      - name: Verify KVM availability
+      - name: Enable and verify KVM access
         id: kvm
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "PASS: KVM available."
-            ls -l /dev/kvm
-          else
+          echo "Runner identity:"
+          id
+
+          if [ ! -c /dev/kvm ]; then
+            echo "ERROR: /dev/kvm is not available on this runner."
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "WARNING: KVM unavailable."
-            ls -ld /dev/kvm 2>/dev/null || true
+            exit 1
           fi
+
+          echo "KVM device before permission repair:"
+          ls -l /dev/kvm
+
+          # GitHub-hosted Linux runners may expose /dev/kvm as root:kvm (0660)
+          # while the ephemeral runner account is not in the kvm group.
+          # Grant access only on this disposable job runner.
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            sudo chmod 0666 /dev/kvm
+          fi
+
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "ERROR: runner still cannot read/write /dev/kvm."
+            ls -l /dev/kvm
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          test -r /dev/kvm
+          test -w /dev/kvm
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "KVM device after permission repair:"
+          ls -l /dev/kvm
+          echo "PASS: runner has read/write access to KVM."
 
       - name: Test V235 on Android 15 emulator
         id: emulator
