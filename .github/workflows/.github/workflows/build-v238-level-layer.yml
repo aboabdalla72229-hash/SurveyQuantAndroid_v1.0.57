@@ -1,0 +1,311 @@
+name: Build SurveyQuant v1.0.238 - Universal DWG Fallback + Level by Layer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SQ238_PATCH_APK.py"
+      - "SQ238_REGRESSION_TEST.js"
+      - ".github/scripts/sq238-emulator-test.sh"
+      - ".github/workflows/build-v238-level-layer.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v238-level-layer
+  cancel-in-progress: false
+
+jobs:
+  build-test-release-v238:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout V238 patch and regression tests
+        uses: actions/checkout@v4
+
+      - name: Validate patch package and Python source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s SQ238_PATCH_APK.py
+          test -s SQ238_REGRESSION_TEST.js
+          test -s .github/scripts/sq238-emulator-test.sh
+          python3 -m py_compile SQ238_PATCH_APK.py
+          bash -n .github/scripts/sq238-emulator-test.sh
+          echo 'PASS: V238 patcher, regression test and emulator script are present and syntactically valid.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/35.0.0"
+          } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download the accepted V237 base APK
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.237-PROJECTION-UI-INPLACE-UPDATE
+          repository: ${{ github.repository }}
+          run-id: 49858999139
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v237-base
+
+      - name: Verify the pinned V237 base APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$(find "$RUNNER_TEMP/v237-base" -type f -name 'SurveyQuant_v1.0.237_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE" || { find "$RUNNER_TEMP/v237-base" -maxdepth 3 -type f -print; exit 1; }
+          unzip -tq "$BASE"
+          echo '2c1572c5a80daece8b4bcaf8b97127e0226c6dcf95f8485f375ddb6df86cd86a  '"$BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/v237-badging.txt"
+          grep -Eq "versionCode='237'.*versionName='1\\.0\\.237'" "$RUNNER_TEMP/v237-badging.txt"
+          PACKAGE="$(sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" "$RUNNER_TEMP/v237-badging.txt" | head -n 1)"
+          MIN_SDK="$(sed -n "s/^sdkVersion:'\\([^']*\\)'.*/\\1/p" "$RUNNER_TEMP/v237-badging.txt" | head -n 1)"
+          test "$PACKAGE" = "com.surveyquant.app"
+          test "$MIN_SDK" = "21"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE"
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test -n "$BASE_CERT"
+          mkdir -p "$RUNNER_TEMP/v238-build" "$RUNNER_TEMP/v238-release"
+          {
+            echo "BASE_APK=$BASE"
+            echo "BASE_PACKAGE=$PACKAGE"
+            echo "BASE_MIN_SDK=$MIN_SDK"
+            echo "BASE_CERT=$BASE_CERT"
+            echo "BUILD_DIR=$RUNNER_TEMP/v238-build"
+            echo "RELEASE_DIR=$RUNNER_TEMP/v238-release"
+          } >> "$GITHUB_ENV"
+          echo 'PASS: accepted V237 base, package ID, minSdk 21 and release signer verified.'
+
+      - name: Patch V237 into V238
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 SQ238_PATCH_APK.py \
+            --input-apk "$BASE_APK" \
+            --output-apk "$BUILD_DIR/SurveyQuant_v1.0.238_UNSIGNED.apk"
+          test -s "$BUILD_DIR/SurveyQuant_v1.0.238_UNSIGNED.apk"
+          unzip -tq "$BUILD_DIR/SurveyQuant_v1.0.238_UNSIGNED.apk"
+          python3 - "$BUILD_DIR/SurveyQuant_v1.0.238_UNSIGNED.apk" "$BUILD_DIR/embedded-index.html" <<'PY'
+          import sys, zipfile
+          apk, html = sys.argv[1:]
+          with zipfile.ZipFile(apk) as z:
+              with open(html, 'wb') as f:
+                  f.write(z.read('assets/index.html'))
+          PY
+          node --check SQ238_REGRESSION_TEST.js
+          node SQ238_REGRESSION_TEST.js "$BUILD_DIR/embedded-index.html" | tee "$BUILD_DIR/v238-regression-test.log"
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BUILD_DIR/SurveyQuant_v1.0.238_UNSIGNED.apk" > "$BUILD_DIR/v238-badging.txt"
+          grep -Eq "versionCode='238'.*versionName='1\\.0\\.238'" "$BUILD_DIR/v238-badging.txt"
+          PACKAGE="$(sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" "$BUILD_DIR/v238-badging.txt" | head -n 1)"
+          MIN_SDK="$(sed -n "s/^sdkVersion:'\\([^']*\\)'.*/\\1/p" "$BUILD_DIR/v238-badging.txt" | head -n 1)"
+          test "$PACKAGE" = "$BASE_PACKAGE"
+          test "$MIN_SDK" = "$BASE_MIN_SDK"
+          grep -q 'CURRENT_VERSION_CODE = 1000238' "$BUILD_DIR/embedded-index.html"
+          echo 'PASS: V238 package metadata and complete JavaScript/DWG/Level-by-Layer regression suite passed.'
+
+      - name: Align, sign and verify V238 with the existing release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$BUILD_DIR/SurveyQuant_v1.0.238_ALIGNED.apk"
+          FINAL="$RELEASE_DIR/SurveyQuant_v1.0.238_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$BUILD_DIR/SurveyQuant_v1.0.238_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --out "$FINAL" "$ALIGNED"
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test -n "$NEW_CERT"
+          test "$NEW_CERT" = "$BASE_CERT" || { echo 'FAIL: V238 release signer differs from V237; update installation would be rejected.'; exit 1; }
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RELEASE_DIR/v238-badging.txt"
+          grep -Eq "versionCode='238'.*versionName='1\\.0\\.238'" "$RELEASE_DIR/v238-badging.txt"
+          unzip -tq "$FINAL"
+          cp "$BUILD_DIR/embedded-index.html" "$RELEASE_DIR/embedded-index.html"
+          cp "$BUILD_DIR/v238-regression-test.log" "$RELEASE_DIR/v238-regression-test.log"
+          cp "$BASE_APK" "$RUNNER_TEMP/v237-base-for-emulator.apk"
+          rm -f "$ALIGNED" "$BUILD_DIR/SurveyQuant_v1.0.238_UNSIGNED.apk" "$STORE"
+          echo 'PASS: V238 is aligned, signed with the existing V237 certificate, and zip-verified.'
+
+      - name: Enable KVM hardware acceleration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/kvm || { echo 'ERROR: /dev/kvm is unavailable.'; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo chmod 0666 /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+          echo 'PASS: KVM read/write access confirmed.'
+
+      - name: Test V237 to V238 in-place update on Android 15
+        id: emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          script: bash .github/scripts/sq238-emulator-test.sh "$RUNNER_TEMP/v237-base-for-emulator.apk" "$RELEASE_DIR/SurveyQuant_v1.0.238_FREE_ANDROID.apk" "$RELEASE_DIR"
+
+      - name: Record emulator result
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          STATUS="$RELEASE_DIR/emulator-status.txt"
+          if [ ! -s "$STATUS" ]; then
+            if [ "${{ steps.emulator.outcome }}" = "failure" ]; then
+              echo 'V238=FAIL_EMULATOR_OR_IN_PLACE_UPDATE' > "$STATUS"
+            else
+              echo 'V238=NOT_RUN' > "$STATUS"
+            fi
+          fi
+
+      - name: Create Arabic report and SHA-256
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE="$RELEASE_DIR"
+          if [ -s "$RELEASE/SurveyQuant_v1.0.238_FREE_ANDROID.apk" ]; then
+            (cd "$RELEASE" && sha256sum SurveyQuant_v1.0.238_FREE_ANDROID.apk > SHA256SUMS.txt)
+          fi
+          {
+            echo '# SurveyQuant v1.0.238 - Universal DWG Fallback + Level by Layer'
+            echo
+            echo '- Built as an in-place update from accepted V237; package ID, minSdk 21 and release signer are preserved.'
+            echo '- DWG projects no longer require Android WebView Worker startup; worker rejection is caught and the bundled LibreDWG native/WASM fallback is attempted.'
+            echo '- CAD preview reads the source drawing with no app-level segment budget and displays geometry, fills, curves, points, text, decoded OLE images and available raster underlay while keeping original DXF bytes as the export base.'
+            echo '- Level by Layer adds explicit layer selection, internal route selection and a second interval-in-meters panel; stations are generated over all eligible paths on the selected layer.'
+            echo '- Manual point picking runs the selected snap first; free placement is used only when no snap target is found within the chosen radius.'
+            echo '- Elevation, distance and point-code text share one text-height setting; point marker size and marker visibility are independent. Each of the three text labels has its own visibility checkbox.'
+            echo '- Regression tests cover a rejected Web Worker followed by a successful LibreDWG fallback, AC1009/AC1027 fidelity paths from the base release, ARC/CIRCLE station paths, duplicate/conflicting station positions, and original-DXF merge guards.'
+            echo
+            echo '## Android 15 emulator update test'
+            cat "$RELEASE/emulator-status.txt" 2>/dev/null || echo 'Not run.'
+            echo
+            echo '## Field verification'
+            echo 'A real DWG/DXF from the target phone and its actual RAM budget should still be opened in the released app. No app can guarantee a file larger than available device memory; the build removes fixed app-side segment caps and avoids a forced Worker-only failure path.'
+          } > "$RELEASE/README_V238_AR.md"
+
+      - name: Upload V238 APK, full preview and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.238-UNIVERSAL-DWG-LEVEL-BY-LAYER
+          path: |
+            ${{ runner.temp }}/v238-release/SurveyQuant_v1.0.238_FREE_ANDROID.apk
+            ${{ runner.temp }}/v238-release/README_V238_AR.md
+            ${{ runner.temp }}/v238-release/SHA256SUMS.txt
+            ${{ runner.temp }}/v238-release/emulator-status.txt
+            ${{ runner.temp }}/v238-release/install-v237-base.txt
+            ${{ runner.temp }}/v238-release/install-v238-over-v237.txt
+            ${{ runner.temp }}/v238-release/launch-v237-base.txt
+            ${{ runner.temp }}/v238-release/launch-v238-after-update.txt
+            ${{ runner.temp }}/v238-release/v237-base-pid.txt
+            ${{ runner.temp }}/v238-release/v238-after-update-pid.txt
+            ${{ runner.temp }}/v238-release/activities-v238.txt
+            ${{ runner.temp }}/v238-release/activity-top-v238.txt
+            ${{ runner.temp }}/v238-release/logcat-v238.txt
+            ${{ runner.temp }}/v238-release/fatal-logcat-v238.txt
+            ${{ runner.temp }}/v238-release/logcat-v238-post-launch.txt
+            ${{ runner.temp }}/v238-release/emulator-diagnostic-summary.txt
+            ${{ runner.temp }}/v238-release/pid-v238-final.txt
+            ${{ runner.temp }}/v238-release/package-v238-after-update.txt
+            ${{ runner.temp }}/v238-release/package-v238-final.txt
+            ${{ runner.temp }}/v238-release/surveyquant-v238-emulator.png
+            ${{ runner.temp }}/v238-release/v238-badging.txt
+            ${{ runner.temp }}/v238-release/embedded-index.html
+            ${{ runner.temp }}/v238-release/v238-regression-test.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Final V238 acceptance gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE="$RELEASE_DIR"
+          test -s "$RELEASE/SurveyQuant_v1.0.238_FREE_ANDROID.apk"
+          grep -qx 'V238=PASS' "$RELEASE/emulator-status.txt" || { cat "$RELEASE/emulator-status.txt"; echo 'NOT ACCEPTED: V238 Android 15 install/update/foreground test did not pass.'; exit 1; }
+          grep -q 'V238 DWG worker rejection -> native LibreDWG fallback' "$BUILD_DIR/v238-regression-test.log"
+          grep -q 'versionCode=.238' "$RELEASE/v238-badging.txt"
+          echo 'ACCEPTED: V238 source regression, signed APK, package metadata, certificate, Android 15 foreground and in-place update gates passed.'
+
+      - name: Publish V238 release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.238
+          name: SurveyQuant v1.0.238 - Universal DWG Fallback + Level by Layer
+          body_path: ${{ runner.temp }}/v238-release/README_V238_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            ${{ runner.temp }}/v238-release/SurveyQuant_v1.0.238_FREE_ANDROID.apk
+            ${{ runner.temp }}/v238-release/README_V238_AR.md
+            ${{ runner.temp }}/v238-release/SHA256SUMS.txt
