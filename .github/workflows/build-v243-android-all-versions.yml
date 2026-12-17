@@ -234,18 +234,40 @@ jobs:
           "$SDK_BUILD/aapt" dump badging "$RELEASE_DIR/SurveyQuant_v1.0.243_FREE_ANDROID.apk" > "$BADGING"
           grep -q "sdkVersion:'21'" "$BADGING" || { echo 'FAIL: minSdkVersion is not Android 5.0/API 21.'; exit 1; }
           grep -q "targetSdkVersion:'33'" "$BADGING" || { echo 'FAIL: unexpected targetSdkVersion; review modern Android behavior before release.'; exit 1; }
-          if grep -q "maxSdkVersion" "$BADGING"; then echo 'FAIL: an Android upper-version limit is present.'; exit 1; fi
+          # aapt dump badging also prints permission-scoped maxSdkVersion values
+          # (for example legacy storage permissions). Those do NOT cap Android OS support.
+          # Inspect only the manifest's uses-sdk element for an actual OS upper bound.
+          MANIFEST_TREE="$RELEASE_DIR/android-compatibility/v243-manifest-xmltree.txt"
+          SDK_BLOCK="$RELEASE_DIR/android-compatibility/v243-uses-sdk-block.txt"
+          "$SDK_BUILD/aapt" dump xmltree "$RELEASE_DIR/SurveyQuant_v1.0.243_FREE_ANDROID.apk" AndroidManifest.xml > "$MANIFEST_TREE"
+          python3 - "$MANIFEST_TREE" "$SDK_BLOCK" <<'PYSDK'
+          import pathlib, re, sys
+          tree = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace').splitlines()
+          start = next((i for i, line in enumerate(tree) if re.search(r'\bE:\s*uses-sdk(?:\s|$)', line)), None)
+          if start is None:
+              raise SystemExit('FAIL: AndroidManifest.xml has no readable uses-sdk element.')
+          block = [tree[start]]
+          for line in tree[start + 1:]:
+              if re.search(r'\bE:\s+', line):
+                  break
+              block.append(line)
+          text = '\n'.join(block) + '\n'
+          pathlib.Path(sys.argv[2]).write_text(text, encoding='utf-8')
+          if re.search(r'android:maxSdkVersion(?:\b|\()', text):
+              raise SystemExit('FAIL: uses-sdk declares an Android OS upper-version limit.')
+          print('PASS: uses-sdk has no maxSdkVersion; permission-scoped maxSdkVersion entries remain allowed.')
+          PYSDK
           grep -q "native-code:.*armeabi-v7a" "$BADGING" || { echo 'FAIL: ARM32 native libraries are missing.'; exit 1; }
           grep -q "native-code:.*arm64-v8a" "$BADGING" || { echo 'FAIL: ARM64 native libraries are missing.'; exit 1; }
           grep -q "package: name='com.surveyquant.app'" "$BADGING"
           {
             echo 'ANDROID_COMPATIBILITY=PASS'
             echo 'MIN_ANDROID=5.0_API21'
-            echo 'MAX_ANDROID=UNRESTRICTED_NO_MAX_SDK'
+            echo 'MAX_ANDROID=NO_USES_SDK_MAX_LIMIT'
             echo 'SUPPORTED_ABI=armeabi-v7a,arm64-v8a'
             echo 'TARGET_SDK=33'
           } | tee "$RELEASE_DIR/android-compatibility/compatibility-contract.txt"
-          echo 'PASS: one APK, Android 5.0/API 21 minimum, no maxSdkVersion, ARM32 and ARM64 libraries verified.'
+          echo 'PASS: one APK, Android 5.0/API 21 minimum, no uses-sdk maxSdkVersion, ARM32 and ARM64 libraries verified.'
 
       - name: Test V240 to V243 on modern Android 15 API 35
         id: android15
@@ -291,7 +313,7 @@ jobs:
           cat > "$RELEASE_DIR/README_V243_AR.md" <<'EOF'
           # SurveyQuant v1.0.243 - دعم Android 5.0+ على ARM32 وARM64
 
-          - ملف APK واحد بحد أدنى Android 5.0 (API 21)، ومن دون maxSdkVersion يمنع الأنظمة الأحدث.
+          - ملف APK واحد بحد أدنى Android 5.0 (API 21)، وعنصر uses-sdk بلا maxSdkVersion يحدد حداً أعلى للنظام. قد تظل بعض الأذونات القديمة محددة بإصدار أقصى دون تقييد تثبيت التطبيق.
           - يدعم مكتبات ARM 32-bit وARM 64-bit، ويحافظ على applicationId وشهادة التوقيع وموارد APK وملفات DEX.
           - لا يطلب من المستخدم اختيار إصدار أندرويد أو تنزيل نسخة منفصلة لكل إصدار.
           - يعيد تطبيق إصلاحات إسقاط اللوحات وLEVEL BY LAYER.
