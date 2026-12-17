@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "SQ243_PATCH_PACKAGE.zip"
+      - "SQ243_PATCH_PACKAGE*.zip"
       - ".github/workflows/build-v243-android-all-versions.yml"
 
 permissions:
@@ -27,36 +27,80 @@ jobs:
       SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
       V240_RUN_ID: "50003272919"
       V240_ARTIFACT_NAME: "SurveyQuant-v1.0.240-PROJECTION-LEVEL-BY-LAYER"
+      BUILD_DIR: ${{ runner.temp }}/sq243-build
+      RELEASE_DIR: ${{ runner.temp }}/sq243-release
+      SQ243_PACKAGE_DIR: ${{ runner.temp }}/sq243-package
 
     steps:
       - name: Checkout repository and validate patch package
         uses: actions/checkout@v4
 
-      - name: Extract SQ243 patch package
+      - name: Resolve and extract the SQ243 patch package
         shell: bash
         run: |
           set -Eeuo pipefail
-          PACKAGE="$GITHUB_WORKSPACE/SQ243_PATCH_PACKAGE.zip"
-          test -s "$PACKAGE" || { echo 'ERROR: SQ243_PATCH_PACKAGE.zip must be in repository root.'; exit 1; }
-          unzip -tq "$PACKAGE"
-          mkdir -p "$RUNNER_TEMP/sq243-package" "$RUNNER_TEMP/sq243-build" "$RUNNER_TEMP/sq243-release"
-          unzip -q -o "$PACKAGE" -d "$RUNNER_TEMP/sq243-package"
-          for file in \
-            SQ243_RUNTIME_PATCH.js \
-            SQ243_PATCH_APK.py \
-            SQ243_HANDLE_CANVAS_PICK.js.txt \
-            SQ243_REGRESSION_TEST.js \
-            SQ243_VALIDATE_HTML_SCRIPTS.py \
-            SQ243_VERIFY_APK_PRESERVATION.py \
-            .github/scripts/sq243-android-api-test.sh; do
-            test -s "$RUNNER_TEMP/sq243-package/$file" || { echo "ERROR: package is missing $file"; exit 1; }
+          shopt -s nullglob
+          candidates=()
+          # GitHub may suffix duplicate uploads with -1, -2, ... . Prefer the
+          # highest suffix (the newest duplicate-safe upload), then validate it.
+          mapfile -t candidate_names < <(
+            find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name 'SQ243_PATCH_PACKAGE*.zip' -printf '%f\n' | sort -Vr
+          )
+          for candidate_name in "${candidate_names[@]}"; do
+            candidate="$GITHUB_WORKSPACE/$candidate_name"
+            [ -s "$candidate" ] || continue
+            candidates+=("$candidate")
           done
-          {
-            echo "SQ243_PACKAGE_DIR=$RUNNER_TEMP/sq243-package"
-            echo "BUILD_DIR=$RUNNER_TEMP/sq243-build"
-            echo "RELEASE_DIR=$RUNNER_TEMP/sq243-release"
-          } >> "$GITHUB_ENV"
-          echo 'PASS: SQ243 patch package ZIP CRC and required files verified.'
+
+          required=(
+            SQ243_RUNTIME_PATCH.js
+            SQ243_PATCH_APK.py
+            SQ243_HANDLE_CANVAS_PICK.js.txt
+            SQ243_REGRESSION_TEST.js
+            SQ243_VALIDATE_HTML_SCRIPTS.py
+            SQ243_VERIFY_APK_PRESERVATION.py
+            .github/scripts/sq243-android-api-test.sh
+          )
+
+          PACKAGE=""
+          for candidate in "${candidates[@]}"; do
+            echo "Checking candidate package: $(basename "$candidate")"
+            if ! unzip -tq "$candidate" >/dev/null 2>&1; then
+              echo "SKIP: corrupt ZIP: $(basename "$candidate")"
+              continue
+            fi
+            listing="$(unzip -Z1 "$candidate")"
+            valid=1
+            for member in "${required[@]}"; do
+              if ! grep -Fqx -- "$member" <<< "$listing"; then
+                echo "SKIP: $(basename "$candidate") is missing archive member: $member"
+                valid=0
+                break
+              fi
+            done
+            if [ "$valid" -eq 1 ]; then PACKAGE="$candidate"; break; fi
+          done
+
+          [ -n "$PACKAGE" ] || {
+            echo 'ERROR: no valid SQ243_PATCH_PACKAGE*.zip found in repository root.'
+            echo 'Expected the SQ243 package ZIP itself, not the outer upload-kit ZIP.'
+            printf 'Root candidates:\n'
+            find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name '*.zip' -printf '%f (%s bytes)\n' | sort
+            exit 1
+          }
+
+          echo "SELECTED_PACKAGE=$(basename "$PACKAGE")"
+          unzip -tq "$PACKAGE"
+          rm -rf "$SQ243_PACKAGE_DIR"
+          mkdir -p "$SQ243_PACKAGE_DIR" "$BUILD_DIR" "$RELEASE_DIR"
+          unzip -q "$PACKAGE" -d "$SQ243_PACKAGE_DIR"
+          for member in "${required[@]}"; do
+            test -s "$SQ243_PACKAGE_DIR/$member" || {
+              echo "ERROR: extracted package is missing $member"
+              exit 1
+            }
+          done
+          echo 'PASS: duplicate-safe package discovery, ZIP CRC, archive members and extracted files verified.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
