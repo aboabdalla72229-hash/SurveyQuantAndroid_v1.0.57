@@ -42,7 +42,9 @@ jobs:
           unzip -tq SQ240_PATCH_PACKAGE.zip
           unzip -q -o SQ240_PATCH_PACKAGE.zip -d "$GITHUB_WORKSPACE"
           test -s SQ240_RUNTIME_PATCH.js
-          echo 'PASS: V240 source package ZIP CRC and required patch sources verified.'
+          test -s .github/scripts/sq240-emulator-test.sh
+          grep -Fq 'grant_declared_runtime_permissions' .github/scripts/sq240-emulator-test.sh
+          echo 'PASS: V240 source package ZIP CRC, patch sources and permission-aware emulator test verified.'
 
       - name: Validate V240 sources
         shell: bash
@@ -288,6 +290,24 @@ jobs:
             ${{ runner.temp }}/v240-release/v240-badging.txt
             ${{ runner.temp }}/v240-release/embedded-index.html
             ${{ runner.temp }}/v240-release/v240-regression-test.log
+            ${{ runner.temp }}/v240-release/v239-base-badging.txt
+            ${{ runner.temp }}/v240-release/permissions-v239.txt
+            ${{ runner.temp }}/v240-release/permissions-v240.txt
+            ${{ runner.temp }}/v240-release/runtime-permissions-v239.txt
+            ${{ runner.temp }}/v240-release/runtime-permissions-v240.txt
+            ${{ runner.temp }}/v240-release/package-permissions-v239.txt
+            ${{ runner.temp }}/v240-release/package-permissions-v240.txt
+            ${{ runner.temp }}/v240-release/grant-v239-CAMERA.txt
+            ${{ runner.temp }}/v240-release/grant-v239-POST_NOTIFICATIONS.txt
+            ${{ runner.temp }}/v240-release/grant-v240-CAMERA.txt
+            ${{ runner.temp }}/v240-release/grant-v240-POST_NOTIFICATIONS.txt
+            ${{ runner.temp }}/v240-release/process-list-v240.txt
+            ${{ runner.temp }}/v240-release/activity-details-v240.txt
+            ${{ runner.temp }}/v240-release/windows-v240.txt
+            ${{ runner.temp }}/v240-release/logcat-v240-final.txt
+            ${{ runner.temp }}/v240-release/activities-v240-stable.txt
+            ${{ runner.temp }}/v240-release/package-v240-stable.txt
+            ${{ runner.temp }}/v240-release/resumed-activity-v240.txt
           if-no-files-found: warn
           retention-days: 30
 
@@ -301,7 +321,11 @@ jobs:
           grep -q 'PASS: direct Layer pick without dropdown selection' "$RELEASE/v240-regression-test.log"
           grep -q 'PASS: reference ENTITIES byte-preservation' "$RELEASE/v240-regression-test.log"
           grep -q 'versionCode=.240' "$RELEASE/v240-badging.txt"
-          echo 'ACCEPTED: V240 runtime regressions, signed APK, package metadata, release certificate and Android 15 in-place update/launch gates passed.'
+          grep -Fq 'GRANTED: android.permission.CAMERA' "$RELEASE/runtime-permissions-v240.txt"
+          grep -Fq 'GRANTED: android.permission.POST_NOTIFICATIONS' "$RELEASE/runtime-permissions-v240.txt"
+          grep -Fq 'com.surveyquant.app' "$RELEASE/activities-v240-stable.txt"
+          grep -Fq 'MainActivity' "$RELEASE/activities-v240-stable.txt"
+          echo 'ACCEPTED: V240 runtime regressions, signed APK, package metadata, release certificate, declared runtime permissions and Android 15 in-place update/45-second foreground stability gates passed.'
 
       - name: Publish V240 release
         if: success()
