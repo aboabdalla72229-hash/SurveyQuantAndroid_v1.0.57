@@ -1,0 +1,393 @@
+name: Build SurveyQuant v1.0.244 - CAD Projection, Traverse and Level by Layer
+run-name: SurveyQuant V244 Build and Full Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SQ244_PATCH_PACKAGE.zip"
+      - ".github/workflows/build-v244-cad-traverse-level.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v244-cad-traverse-level-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-release-v244:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+      V243_RUN_ID: "50168824944"
+      V243_ARTIFACT_NAME: "SurveyQuant-v1.0.243-CAD-PROJECTION-LEVEL-BY-LAYER"
+      V243_APK_SHA256: "c1aaa31cf136f6be0ae21ccf47d916746cf83d4287e92dd5ad9d98528a00af93"
+      RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
+
+    steps:
+      - name: Checkout repository and validate exact V244 package
+        uses: actions/checkout@v4
+
+      - name: Resolve and extract SQ244_PATCH_PACKAGE.zip
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/SQ244_PATCH_PACKAGE.zip"
+          test -s "$PACKAGE" || { echo 'ERROR: SQ244_PATCH_PACKAGE.zip is missing from repository root.'; find "$GITHUB_WORKSPACE" -maxdepth 2 -type f -printf '%P (%s bytes)\n' | sort; exit 1; }
+          unzip -tq "$PACKAGE"
+          PACKAGE_DIR="$RUNNER_TEMP/sq244-package"
+          BUILD_DIR="$RUNNER_TEMP/sq244-build"
+          RELEASE_DIR="$RUNNER_TEMP/sq244-release"
+          rm -rf "$PACKAGE_DIR" "$BUILD_DIR" "$RELEASE_DIR"
+          mkdir -p "$PACKAGE_DIR" "$BUILD_DIR" "$RELEASE_DIR"
+          unzip -q "$PACKAGE" -d "$PACKAGE_DIR"
+          required=(
+            SQ244_RUNTIME_PATCH.js
+            SQ244_PATCH_APK.py
+            SQ244_REGRESSION_TEST.js
+            SQ244_CAD_ENGINE_TEST.js
+            SQ244_TRAVERSE_ROUNDTRIP_TEST.js
+            SQ244_VALIDATE_HTML_SCRIPTS.py
+            SQ244_VERIFY_APK_PRESERVATION.py
+            README_V244_AR.md
+            .github/scripts/sq244-android-api-test.sh
+          )
+          for file in "${required[@]}"; do
+            test -s "$PACKAGE_DIR/$file" || { echo "ERROR: package member missing: $file"; unzip -Z1 "$PACKAGE"; exit 1; }
+          done
+          {
+            echo "SQ244_PACKAGE_DIR=$PACKAGE_DIR"
+            echo "BUILD_DIR=$BUILD_DIR"
+            echo "RELEASE_DIR=$RELEASE_DIR"
+          } >> "$GITHUB_ENV"
+          echo 'PASS: SQ244 ZIP CRC and all nine required package members verified.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/35.0.0"
+          } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download the accepted V243 APK baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.V243_ARTIFACT_NAME }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.V243_RUN_ID }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq244-v243-base
+
+      - name: Verify exact V243 baseline, package ID and release signer
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$(find "$RUNNER_TEMP/sq244-v243-base" -type f -name 'SurveyQuant_v1.0.243_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE" || { find "$RUNNER_TEMP/sq244-v243-base" -maxdepth 3 -type f -printf '%P (%s bytes)\n'; exit 1; }
+          echo "$V243_APK_SHA256  $BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$BUILD_DIR/v243-badging.txt"
+          grep -Eq "versionCode='243'.*versionName='1\\.0\\.243'" "$BUILD_DIR/v243-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$BUILD_DIR/v243-badging.txt"
+          grep -q "sdkVersion:'21'" "$BUILD_DIR/v243-badging.txt"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE" > "$BUILD_DIR/v243-signature-verification.txt" 2>&1
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$BASE_CERT" = "$RELEASE_CERT_SHA256" || { echo "Unexpected base signer: $BASE_CERT"; exit 1; }
+          cp "$BASE" "$BUILD_DIR/SurveyQuant_v1.0.243_BASE.apk"
+          unzip -p "$BASE" assets/index.html > "$BUILD_DIR/v243-base-index.html"
+          test -s "$BUILD_DIR/v243-base-index.html"
+          node "$SQ244_PACKAGE_DIR/SQ244_CAD_ENGINE_TEST.js" "$BUILD_DIR/v243-base-index.html" | tee "$BUILD_DIR/cad-engine-integration-test.log"
+          grep -q 'ACCEPTED: SQ244 production CAD engine integration checks passed.' "$BUILD_DIR/cad-engine-integration-test.log"
+          echo "BASE_CERT=$BASE_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: exact V243 SHA-256, application ID, minSdk 21, release certificate and real embedded CAD engine checks verified.'
+
+      - name: Patch V243 to V244 without changing DEX or Android resources
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$SQ244_PACKAGE_DIR/SQ244_PATCH_APK.py" \
+            --base-apk "$BUILD_DIR/SurveyQuant_v1.0.243_BASE.apk" \
+            --runtime-js "$SQ244_PACKAGE_DIR/SQ244_RUNTIME_PATCH.js" \
+            --output-apk "$BUILD_DIR/SurveyQuant_v1.0.244_UNSIGNED.apk" \
+            --report "$BUILD_DIR/SQ244_PATCH_REPORT.json" | tee "$BUILD_DIR/patch-report.log"
+          python3 -m py_compile \
+            "$SQ244_PACKAGE_DIR/SQ244_PATCH_APK.py" \
+            "$SQ244_PACKAGE_DIR/SQ244_VALIDATE_HTML_SCRIPTS.py" \
+            "$SQ244_PACKAGE_DIR/SQ244_VERIFY_APK_PRESERVATION.py"
+          node --check "$SQ244_PACKAGE_DIR/SQ244_RUNTIME_PATCH.js"
+          node --check "$SQ244_PACKAGE_DIR/SQ244_REGRESSION_TEST.js"
+          node --check "$SQ244_PACKAGE_DIR/SQ244_CAD_ENGINE_TEST.js"
+          node --check "$SQ244_PACKAGE_DIR/SQ244_TRAVERSE_ROUNDTRIP_TEST.js"
+          unzip -tq "$BUILD_DIR/SurveyQuant_v1.0.244_UNSIGNED.apk"
+          test -s "$BUILD_DIR/SurveyQuant_v1.0.244_UNSIGNED.apk"
+          echo 'PASS: V244 unsigned APK patched and ZIP-verified.'
+
+      - name: Run SQ244 traverse, SDR, route and projection regression tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node "$SQ244_PACKAGE_DIR/SQ244_REGRESSION_TEST.js" "$SQ244_PACKAGE_DIR/SQ244_RUNTIME_PATCH.js" | tee "$BUILD_DIR/sq244-regression-test.log"
+          grep -q 'ACCEPTED: SQ244 regression suite passed all offline checks.' "$BUILD_DIR/sq244-regression-test.log"
+          grep -q 'ACCEPTED: SQ244 production CAD engine integration checks passed.' "$BUILD_DIR/cad-engine-integration-test.log"
+
+      - name: Validate every embedded application JavaScript block
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          INDEX="$BUILD_DIR/patched-index.html"
+          unzip -p "$BUILD_DIR/SurveyQuant_v1.0.244_UNSIGNED.apk" assets/index.html > "$INDEX"
+          test -s "$INDEX"
+          python3 "$SQ244_PACKAGE_DIR/SQ244_VALIDATE_HTML_SCRIPTS.py" "$INDEX" | tee "$BUILD_DIR/inline-script-syntax.log"
+          grep -q 'PASS: Node syntax verified' "$BUILD_DIR/inline-script-syntax.log"
+          node "$SQ244_PACKAGE_DIR/SQ244_TRAVERSE_ROUNDTRIP_TEST.js" "$INDEX" | tee "$BUILD_DIR/traverse-roundtrip-test.log"
+          grep -q 'ACCEPTED: SQ244 actual Traverse export/import round-trip checks passed.' "$BUILD_DIR/traverse-roundtrip-test.log"
+
+      - name: Verify all non-target APK payloads are byte-identical
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$SQ244_PACKAGE_DIR/SQ244_VERIFY_APK_PRESERVATION.py" \
+            "$BUILD_DIR/SurveyQuant_v1.0.243_BASE.apk" \
+            "$BUILD_DIR/SurveyQuant_v1.0.244_UNSIGNED.apk" \
+            --report "$BUILD_DIR/SQ244_PRESERVATION_REPORT.json" | tee "$BUILD_DIR/preservation-check.log"
+          grep -q '"result": "PASS"' "$BUILD_DIR/preservation-check.log"
+
+      - name: Align, sign and verify V244 with the established release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$BUILD_DIR/SurveyQuant_v1.0.244_ALIGNED.apk"
+          FINAL="$RELEASE_DIR/SurveyQuant_v1.0.244_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$BUILD_DIR/SurveyQuant_v1.0.244_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "$FINAL" "$ALIGNED"
+          test ! -s "$FINAL.idsig" || { echo 'FAIL: unexpected v4 .idsig file.'; exit 1; }
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RELEASE_DIR/apk-signature-verification.txt" 2>&1
+          cat "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$NEW_CERT" = "$BASE_CERT" || { echo "FAIL: V244 signer differs from V243: $NEW_CERT"; exit 1; }
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RELEASE_DIR/v244-badging.txt"
+          grep -Eq "versionCode='244'.*versionName='1\\.0\\.244'" "$RELEASE_DIR/v244-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RELEASE_DIR/v244-badging.txt"
+          grep -q "sdkVersion:'21'" "$RELEASE_DIR/v244-badging.txt"
+          unzip -tq "$FINAL"
+          cp "$BUILD_DIR/SQ244_PATCH_REPORT.json" "$RELEASE_DIR/"
+          cp "$BUILD_DIR/SQ244_PRESERVATION_REPORT.json" "$RELEASE_DIR/"
+          cp "$BUILD_DIR/sq244-regression-test.log" "$RELEASE_DIR/"
+          cp "$BUILD_DIR/traverse-roundtrip-test.log" "$RELEASE_DIR/"
+          cp "$BUILD_DIR/cad-engine-integration-test.log" "$RELEASE_DIR/"
+          cp "$BUILD_DIR/inline-script-syntax.log" "$RELEASE_DIR/"
+          cp "$BUILD_DIR/preservation-check.log" "$RELEASE_DIR/"
+          cp "$BUILD_DIR/v243-badging.txt" "$RELEASE_DIR/"
+          rm -f "$ALIGNED" "$BUILD_DIR/SurveyQuant_v1.0.244_UNSIGNED.apk" "$STORE"
+          echo "NEW_CERT=$NEW_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: V244 zipaligned, signed, signature-matched and archive-verified.'
+
+      - name: Verify Android 5.0+ ABI and manifest compatibility contract
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RELEASE_DIR/android-compatibility"
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          BADGING="$RELEASE_DIR/android-compatibility/v244-badging.txt"
+          "$SDK_BUILD/aapt" dump badging "$RELEASE_DIR/SurveyQuant_v1.0.244_FREE_ANDROID.apk" > "$BADGING"
+          grep -q "sdkVersion:'21'" "$BADGING" || { echo 'FAIL: minimum Android API is not 21.'; exit 1; }
+          grep -q "targetSdkVersion:'33'" "$BADGING" || { echo 'FAIL: unexpected target SDK; investigate compatibility before changing it.'; exit 1; }
+          grep -q "native-code:.*armeabi-v7a" "$BADGING" || { echo 'FAIL: ARM32 native libraries are missing.'; exit 1; }
+          grep -q "native-code:.*arm64-v8a" "$BADGING" || { echo 'FAIL: ARM64 native libraries are missing.'; exit 1; }
+          "$SDK_BUILD/aapt" dump xmltree "$RELEASE_DIR/SurveyQuant_v1.0.244_FREE_ANDROID.apk" AndroidManifest.xml > "$RELEASE_DIR/android-compatibility/manifest-xmltree.txt"
+          python3 - "$RELEASE_DIR/android-compatibility/manifest-xmltree.txt" <<'PY'
+          import re,sys
+          lines=open(sys.argv[1],encoding='utf-8',errors='replace').read().splitlines()
+          start=next((i for i,x in enumerate(lines) if re.search(r'\bE:\s*uses-sdk(?:\s|$)',x)),None)
+          if start is None: raise SystemExit('FAIL: uses-sdk element not found')
+          block=[lines[start]]
+          for line in lines[start+1:]:
+              if re.search(r'\bE:\s+',line): break
+              block.append(line)
+          if re.search(r'android:maxSdkVersion(?:\b|\()', '\n'.join(block)):
+              raise SystemExit('FAIL: manifest imposes a maximum Android OS version')
+          print('PASS: uses-sdk sets a minimum but no maximum Android OS version.')
+          PY
+          {
+            echo 'ANDROID_COMPATIBILITY=PASS'
+            echo 'MIN_ANDROID=5.0_API21'
+            echo 'MAX_ANDROID=NO_USES_SDK_MAX_LIMIT'
+            echo 'SUPPORTED_ABI=armeabi-v7a,arm64-v8a'
+            echo 'TARGET_SDK=33'
+          } | tee "$RELEASE_DIR/android-compatibility/compatibility-contract.txt"
+
+      - name: Confirm KVM availability
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/kvm || { echo 'ERROR: /dev/kvm is unavailable.'; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo chmod 0666 /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+          echo 'PASS: KVM read/write access confirmed.'
+
+      - name: Install V243 and update to V244 on Android 15 API 35
+        id: android15
+        uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          script: bash "$SQ244_PACKAGE_DIR/.github/scripts/sq244-android-api-test.sh" "$BUILD_DIR/SurveyQuant_v1.0.243_BASE.apk" "$RELEASE_DIR/SurveyQuant_v1.0.244_FREE_ANDROID.apk" "$RELEASE_DIR/android15" 35
+
+      - name: Record Android 15 result
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RELEASE_DIR/android15"
+          if [ ! -s "$RELEASE_DIR/android15/emulator-status.txt" ]; then
+            if [ "${{ steps.android15.outcome }}" = 'failure' ]; then
+              echo 'V244_API35=FAIL_INSTALL_UPDATE_OR_LAUNCH' > "$RELEASE_DIR/android15/emulator-status.txt"
+            else
+              echo 'V244_API35=NOT_RUN' > "$RELEASE_DIR/android15/emulator-status.txt"
+            fi
+          fi
+
+      - name: Prepare Arabic report and SHA-256
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [ -s "$RELEASE_DIR/SurveyQuant_v1.0.244_FREE_ANDROID.apk" ]; then
+            (cd "$RELEASE_DIR" && sha256sum SurveyQuant_v1.0.244_FREE_ANDROID.apk > SHA256SUMS.txt)
+          fi
+          cat > "$RELEASE_DIR/README_V244_AR.md" <<'EOF'
+          # SurveyQuant v1.0.244
+
+          - تحديث مباشر من V243 مع الحفاظ على شهادة التوقيع ومعرف التطبيق وموارد APK وملفات DEX.
+          - إصلاح دمج لوحتين DXF/DWG: دمج مباشر أو توجيه بنقطتين، مع معاينة اللوحتين وتصدير سجلات CAD الخام.
+          - تحديد مسار LINE/LINE_CHAIN/Polyline مفتوح أو مغلق في Level by Layer، وإبرازه واستخراج المناسيب عليه وحده.
+          - استيراد CSV/TXT/PNT/JOB/JOP وSDR33 وExcel في الترافيرس، مع الاحتفاظ بنقطة الإغلاق المتكررة.
+          - اختبارات parsing/syntax/byte-preservation واختبار تحديث وتشغيل Android 15.
+          - ملفات JOB/JOP الثنائية المغلقة أو غير النصية لا تُفك بالتخمين، ويجب توفير تصدير نصي من جهاز المساحة.
+          EOF
+
+      - name: Upload V244 APK and full diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.244-CAD-TRAVERSE-LEVEL-BY-LAYER
+          path: |
+            ${{ runner.temp }}/sq244-release/SurveyQuant_v1.0.244_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq244-release/README_V244_AR.md
+            ${{ runner.temp }}/sq244-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq244-release/apk-signature-verification.txt
+            ${{ runner.temp }}/sq244-release/v244-badging.txt
+            ${{ runner.temp }}/sq244-release/v243-badging.txt
+            ${{ runner.temp }}/sq244-release/SQ244_PATCH_REPORT.json
+            ${{ runner.temp }}/sq244-release/SQ244_PRESERVATION_REPORT.json
+            ${{ runner.temp }}/sq244-release/sq244-regression-test.log
+            ${{ runner.temp }}/sq244-release/traverse-roundtrip-test.log
+            ${{ runner.temp }}/sq244-release/cad-engine-integration-test.log
+            ${{ runner.temp }}/sq244-release/inline-script-syntax.log
+            ${{ runner.temp }}/sq244-release/preservation-check.log
+            ${{ runner.temp }}/sq244-release/android-compatibility/**
+            ${{ runner.temp }}/sq244-release/android15/**
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Final V244 acceptance gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s "$RELEASE_DIR/SurveyQuant_v1.0.244_FREE_ANDROID.apk"
+          grep -qx 'ANDROID_COMPATIBILITY=PASS' "$RELEASE_DIR/android-compatibility/compatibility-contract.txt"
+          grep -qx 'V244_API35=PASS' "$RELEASE_DIR/android15/emulator-status.txt" || { cat "$RELEASE_DIR/android15/emulator-status.txt"; echo 'NOT ACCEPTED: Android 15 V243-to-V244 install/update/launch test did not pass.'; exit 1; }
+          grep -q 'ACCEPTED: SQ244 regression suite passed all offline checks.' "$RELEASE_DIR/sq244-regression-test.log"
+          grep -q 'ACCEPTED: SQ244 production CAD engine integration checks passed.' "$RELEASE_DIR/cad-engine-integration-test.log"
+          grep -q 'ACCEPTED: SQ244 actual Traverse export/import round-trip checks passed.' "$RELEASE_DIR/traverse-roundtrip-test.log"
+          grep -q 'PASS: Node syntax verified' "$RELEASE_DIR/inline-script-syntax.log"
+          grep -q '"result": "PASS"' "$RELEASE_DIR/preservation-check.log"
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -Eq "versionCode='244'.*versionName='1\\.0\\.244'" "$RELEASE_DIR/v244-badging.txt"
+          echo 'ACCEPTED: V244 signed APK, byte-preservation, CAD/Traverse/Level tests and Android 15 update gate passed.'
+
+      - name: Publish V244 GitHub release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.244
+          name: SurveyQuant v1.0.244 - CAD Projection, Traverse and Level by Layer
+          body_path: ${{ runner.temp }}/sq244-release/README_V244_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            ${{ runner.temp }}/sq244-release/SurveyQuant_v1.0.244_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq244-release/README_V244_AR.md
+            ${{ runner.temp }}/sq244-release/SHA256SUMS.txt
