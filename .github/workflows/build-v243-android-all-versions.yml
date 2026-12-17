@@ -1,4 +1,5 @@
 name: Build SurveyQuant v1.0.243 - Android 5+ ARM Universal Compatibility
+run-name: SurveyQuant V243 Build and Validation
 
 on:
   workflow_dispatch:
@@ -12,9 +13,10 @@ permissions:
   actions: read
   contents: write
 
+# Use a fresh group so the stale V243 queued run cannot hold this repair.
 concurrency:
-  group: surveyquant-v243-android-all-versions
-  cancel-in-progress: false
+  group: surveyquant-v243-repaired-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-test-release-v243:
@@ -27,9 +29,6 @@ jobs:
       SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
       V240_RUN_ID: "50003272919"
       V240_ARTIFACT_NAME: "SurveyQuant-v1.0.240-PROJECTION-LEVEL-BY-LAYER"
-      BUILD_DIR: ${{ runner.temp }}/sq243-build
-      RELEASE_DIR: ${{ runner.temp }}/sq243-release
-      SQ243_PACKAGE_DIR: ${{ runner.temp }}/sq243-package
 
     steps:
       - name: Checkout repository and validate patch package
@@ -39,10 +38,21 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+
+          # runner.temp is a runner-only context. Resolve it inside the step,
+          # then export the concrete paths for every following step.
+          BUILD_DIR="$RUNNER_TEMP/sq243-build"
+          RELEASE_DIR="$RUNNER_TEMP/sq243-release"
+          SQ243_PACKAGE_DIR="$RUNNER_TEMP/sq243-package"
+          {
+            echo "BUILD_DIR=$BUILD_DIR"
+            echo "RELEASE_DIR=$RELEASE_DIR"
+            echo "SQ243_PACKAGE_DIR=$SQ243_PACKAGE_DIR"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$BUILD_DIR" "$RELEASE_DIR"
+
           shopt -s nullglob
           candidates=()
-          # GitHub may suffix duplicate uploads with -1, -2, ... . Prefer the
-          # highest suffix (the newest duplicate-safe upload), then validate it.
           mapfile -t candidate_names < <(
             find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name 'SQ243_PATCH_PACKAGE*.zip' -printf '%f\n' | sort -Vr
           )
@@ -83,8 +93,7 @@ jobs:
 
           [ -n "$PACKAGE" ] || {
             echo 'ERROR: no valid SQ243_PATCH_PACKAGE*.zip found in repository root.'
-            echo 'Expected the SQ243 package ZIP itself, not the outer upload-kit ZIP.'
-            printf 'Root candidates:\n'
+            echo 'Expected the SQ243 patch ZIP, not the outer upload-kit ZIP.'
             find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name '*.zip' -printf '%f (%s bytes)\n' | sort
             exit 1
           }
@@ -92,7 +101,7 @@ jobs:
           echo "SELECTED_PACKAGE=$(basename "$PACKAGE")"
           unzip -tq "$PACKAGE"
           rm -rf "$SQ243_PACKAGE_DIR"
-          mkdir -p "$SQ243_PACKAGE_DIR" "$BUILD_DIR" "$RELEASE_DIR"
+          mkdir -p "$SQ243_PACKAGE_DIR"
           unzip -q "$PACKAGE" -d "$SQ243_PACKAGE_DIR"
           for member in "${required[@]}"; do
             test -s "$SQ243_PACKAGE_DIR/$member" || {
@@ -100,7 +109,7 @@ jobs:
               exit 1
             }
           done
-          echo 'PASS: duplicate-safe package discovery, ZIP CRC, archive members and extracted files verified.'
+          echo 'PASS: package discovery, ZIP CRC, required members and extracted files verified.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
@@ -159,16 +168,16 @@ jobs:
           SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
           "$SDK_BUILD/aapt" dump badging "$BASE" > "$BUILD_DIR/v240-badging.txt"
           grep -Eq "versionCode='240'.*versionName='1\\.0\\.240'" "$BUILD_DIR/v240-badging.txt"
-          PACKAGE="$(sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" "$BUILD_DIR/v240-badging.txt" | head -n 1)"
+          PACKAGE_NAME="$(sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p" "$BUILD_DIR/v240-badging.txt" | head -n 1)"
           MIN_SDK="$(sed -n "s/^sdkVersion:'\\([^']*\\)'.*/\\1/p" "$BUILD_DIR/v240-badging.txt" | head -n 1)"
-          test "$PACKAGE" = 'com.surveyquant.app'
+          test "$PACKAGE_NAME" = 'com.surveyquant.app'
           test "$MIN_SDK" = '21'
           "$SDK_BUILD/apksigner" verify --verbose "$BASE"
           BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
           test "$BASE_CERT" = 'cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f'
           cp "$BASE" "$BUILD_DIR/SurveyQuant_v1.0.240_BASE.apk"
           echo "BASE_CERT=$BASE_CERT" >> "$GITHUB_ENV"
-          echo 'PASS: exact V240 base SHA-256, application ID, minSdk 21 and signing certificate verified.'
+          echo 'PASS: V240 SHA-256, application ID, minSdk 21 and signing certificate verified.'
 
       - name: Patch V240 APK directly without rebuilding Android resources or DEX
         shell: bash
@@ -189,7 +198,7 @@ jobs:
           "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$BUILD_DIR/SurveyQuant_v1.0.243_UNSIGNED.apk" > "$BUILD_DIR/v243-unsigned-badging.txt"
           grep -Eq "versionCode='243'.*versionName='1\\.0\\.243'" "$BUILD_DIR/v243-unsigned-badging.txt"
           grep -q "sdkVersion:'21'" "$BUILD_DIR/v243-unsigned-badging.txt"
-          echo 'PASS: V243 patched in-place at ZIP/AXML asset level; Android resources and DEX preserved.'
+          echo 'PASS: V243 patched at ZIP/AXML asset level; Android resources and DEX preserved.'
 
       - name: Run SQ243 native CAD and LEVEL BY LAYER regression tests
         shell: bash
@@ -200,7 +209,7 @@ jobs:
           test -s "$INDEX"
           python3 "$SQ243_PACKAGE_DIR/SQ243_VALIDATE_HTML_SCRIPTS.py" "$INDEX" | tee "$BUILD_DIR/inline-script-syntax.log"
           node "$SQ243_PACKAGE_DIR/SQ243_REGRESSION_TEST.js" "$INDEX" "$SQ243_PACKAGE_DIR/SQ243_RUNTIME_PATCH.js" | tee "$BUILD_DIR/sq243-regression-test.log"
-          echo 'PASS: patched unsigned APK HTML scripts and SQ243 CAD/LEVEL BY LAYER fixtures passed.'
+          echo 'PASS: embedded scripts and CAD/LEVEL BY LAYER regression fixtures passed.'
 
       - name: Verify source APK resources and native payload were preserved
         shell: bash
@@ -242,7 +251,7 @@ jobs:
           grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
           "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
           NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
-          test "$NEW_CERT" = "$BASE_CERT" || { echo 'FAIL: V243 signing certificate differs from V240; update install would fail.'; exit 1; }
+          test "$NEW_CERT" = "$BASE_CERT" || { echo 'FAIL: V243 signing certificate differs from V240.'; exit 1; }
           "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RELEASE_DIR/v243-badging.txt"
           grep -Eq "versionCode='243'.*versionName='1\\.0\\.243'" "$RELEASE_DIR/v243-badging.txt"
           grep -q "package: name='com.surveyquant.app'" "$RELEASE_DIR/v243-badging.txt"
@@ -256,7 +265,7 @@ jobs:
           cp "$BUILD_DIR/SurveyQuant_v1.0.240_BASE.apk" "$RUNNER_TEMP/SurveyQuant_v1.0.240_BASE.apk"
           rm -f "$ALIGNED" "$BUILD_DIR/SurveyQuant_v1.0.243_UNSIGNED.apk" "$STORE"
           echo "NEW_CERT=$NEW_CERT" >> "$GITHUB_ENV"
-          echo 'PASS: V243 aligned, v1/v2/v3 release-signed, APK-verified and update-signature matched to V240; no .idsig sidecar.'
+          echo 'PASS: V243 aligned, signed and verified; signature matches V240; no .idsig sidecar.'
 
       - name: Confirm KVM availability
         shell: bash
@@ -277,10 +286,9 @@ jobs:
           BADGING="$RELEASE_DIR/android-compatibility/v243-badging.txt"
           "$SDK_BUILD/aapt" dump badging "$RELEASE_DIR/SurveyQuant_v1.0.243_FREE_ANDROID.apk" > "$BADGING"
           grep -q "sdkVersion:'21'" "$BADGING" || { echo 'FAIL: minSdkVersion is not Android 5.0/API 21.'; exit 1; }
-          grep -q "targetSdkVersion:'33'" "$BADGING" || { echo 'FAIL: unexpected targetSdkVersion; review modern Android behavior before release.'; exit 1; }
-          # aapt dump badging also prints permission-scoped maxSdkVersion values
-          # (for example legacy storage permissions). Those do NOT cap Android OS support.
-          # Inspect only the manifest's uses-sdk element for an actual OS upper bound.
+          grep -q "targetSdkVersion:'33'" "$BADGING" || { echo 'FAIL: unexpected targetSdkVersion; review modern Android behavior.'; exit 1; }
+          # aapt dump badging includes permission-scoped maxSdkVersion values.
+          # Check only the manifest uses-sdk element for an OS-wide upper bound.
           MANIFEST_TREE="$RELEASE_DIR/android-compatibility/v243-manifest-xmltree.txt"
           SDK_BLOCK="$RELEASE_DIR/android-compatibility/v243-uses-sdk-block.txt"
           "$SDK_BUILD/aapt" dump xmltree "$RELEASE_DIR/SurveyQuant_v1.0.243_FREE_ANDROID.apk" AndroidManifest.xml > "$MANIFEST_TREE"
@@ -299,7 +307,7 @@ jobs:
           pathlib.Path(sys.argv[2]).write_text(text, encoding='utf-8')
           if re.search(r'android:maxSdkVersion(?:\b|\()', text):
               raise SystemExit('FAIL: uses-sdk declares an Android OS upper-version limit.')
-          print('PASS: uses-sdk has no maxSdkVersion; permission-scoped maxSdkVersion entries remain allowed.')
+          print('PASS: uses-sdk has no maxSdkVersion; permission-scoped limits are allowed.')
           PYSDK
           grep -q "native-code:.*armeabi-v7a" "$BADGING" || { echo 'FAIL: ARM32 native libraries are missing.'; exit 1; }
           grep -q "native-code:.*arm64-v8a" "$BADGING" || { echo 'FAIL: ARM64 native libraries are missing.'; exit 1; }
@@ -311,7 +319,7 @@ jobs:
             echo 'SUPPORTED_ABI=armeabi-v7a,arm64-v8a'
             echo 'TARGET_SDK=33'
           } | tee "$RELEASE_DIR/android-compatibility/compatibility-contract.txt"
-          echo 'PASS: one APK, Android 5.0/API 21 minimum, no uses-sdk maxSdkVersion, ARM32 and ARM64 libraries verified.'
+          echo 'PASS: one APK, Android 5.0/API 21 minimum, no uses-sdk maxSdkVersion, ARM32 and ARM64 verified.'
 
       - name: Test V240 to V243 on modern Android 15 API 35
         id: android15
@@ -355,14 +363,13 @@ jobs:
             (cd "$RELEASE_DIR" && sha256sum SurveyQuant_v1.0.243_FREE_ANDROID.apk > SHA256SUMS.txt)
           fi
           cat > "$RELEASE_DIR/README_V243_AR.md" <<'EOF'
-          # SurveyQuant v1.0.243 - دعم Android 5.0+ على ARM32 وARM64
+          # SurveyQuant v1.0.243 - Android 5.0+ ARM32 وARM64
 
-          - ملف APK واحد بحد أدنى Android 5.0 (API 21)، وعنصر uses-sdk بلا maxSdkVersion يحدد حداً أعلى للنظام. قد تظل بعض الأذونات القديمة محددة بإصدار أقصى دون تقييد تثبيت التطبيق.
-          - يدعم مكتبات ARM 32-bit وARM 64-bit، ويحافظ على applicationId وشهادة التوقيع وموارد APK وملفات DEX.
-          - لا يطلب من المستخدم اختيار إصدار أندرويد أو تنزيل نسخة منفصلة لكل إصدار.
-          - يعيد تطبيق إصلاحات إسقاط اللوحات وLEVEL BY LAYER.
-          - يفحص التوافق العام من بيانات الحزمة، ثم يجري اختبار تثبيت وتحديث وتشغيل على Android 15 API 35.
-          - التوافق مع أجهزة x86 فقط غير مشمول لأن المكتبات الأصلية المتاحة ARM فقط.
+          - ملف APK واحد بحد أدنى Android 5.0 (API 21)، وعنصر uses-sdk بلا maxSdkVersion يحدد حداً أعلى للنظام.
+          - يدعم ARM32 وARM64 ويحافظ على applicationId وشهادة التوقيع وموارد APK وملفات DEX.
+          - لا يحتاج المستخدم إلى اختيار إصدار أندرويد أو تنزيل نسخة منفصلة.
+          - يحتوي إصلاحات إسقاط اللوحات وLEVEL BY LAYER.
+          - اختبار التشغيل على المحاكي لا يغني عن الاختبار الميداني على أجهزة المستخدمين.
           EOF
 
       - name: Upload V243 APK and diagnostics
@@ -392,7 +399,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           test -s "$RELEASE_DIR/SurveyQuant_v1.0.243_FREE_ANDROID.apk"
-          grep -qx 'ANDROID_COMPATIBILITY=PASS' "$RELEASE_DIR/android-compatibility/compatibility-contract.txt" || { cat "$RELEASE_DIR/android-compatibility/compatibility-contract.txt"; echo 'NOT ACCEPTED: Android minimum/maximum/ABI compatibility contract failed.'; exit 1; }
+          grep -qx 'ANDROID_COMPATIBILITY=PASS' "$RELEASE_DIR/android-compatibility/compatibility-contract.txt" || { cat "$RELEASE_DIR/android-compatibility/compatibility-contract.txt"; echo 'NOT ACCEPTED: Android compatibility contract failed.'; exit 1; }
           grep -qx 'V243_API35=PASS' "$RELEASE_DIR/android15/emulator-status.txt" || { cat "$RELEASE_DIR/android15/emulator-status.txt"; echo 'NOT ACCEPTED: Android 15 install/launch test did not pass.'; exit 1; }
           grep -q 'ACCEPTED: SQ243 regression suite passed all offline checks.' "$RELEASE_DIR/sq243-regression-test.log"
           grep -q 'PASS: Node syntax verified' "$RELEASE_DIR/inline-script-syntax.log"
@@ -400,7 +407,7 @@ jobs:
           grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
           grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
           grep -Eq "versionCode='243'.*versionName='1\\.0\\.243'" "$RELEASE_DIR/v243-badging.txt"
-          echo 'ACCEPTED: standalone V243 APK signature, version metadata, CAD regression and Android 5.0+ ARM32/ARM64 compatibility contract and Android 15 installation/update/launch checks passed.'
+          echo 'ACCEPTED: V243 signed APK, version, CAD tests and Android 5.0+ ARM32/ARM64 contract passed.'
 
       - name: Publish V243 GitHub release
         if: success()
