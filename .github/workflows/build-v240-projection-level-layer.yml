@@ -1,0 +1,321 @@
+name: Build SurveyQuant v1.0.240 - Projection Board Integrity + Direct Level by Layer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SQ240_PATCH_PACKAGE.zip"
+      - "SQ240_RUNTIME_PATCH.js"
+      - "SQ240_PATCH_APK.py"
+      - "SQ240_REGRESSION_TEST.js"
+      - ".github/scripts/sq240-emulator-test.sh"
+      - ".github/workflows/build-v240-projection-level-layer.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v240-projection-level-layer
+  cancel-in-progress: false
+
+jobs:
+  build-test-release-v240:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+
+    steps:
+      - name: Checkout V240 patch and tests
+        uses: actions/checkout@v4
+
+      - name: Extract the reproducible V240 source package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s SQ240_PATCH_PACKAGE.zip
+          unzip -tq SQ240_PATCH_PACKAGE.zip
+          unzip -q -o SQ240_PATCH_PACKAGE.zip -d "$GITHUB_WORKSPACE"
+          test -s SQ240_RUNTIME_PATCH.js
+          echo 'PASS: V240 source package ZIP CRC and required patch sources verified.'
+
+      - name: Validate V240 sources
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s SQ240_RUNTIME_PATCH.js
+          test -s SQ240_PATCH_APK.py
+          test -s SQ240_REGRESSION_TEST.js
+          test -s .github/scripts/sq240-emulator-test.sh
+          python3 -m py_compile SQ240_PATCH_APK.py
+          bash -n .github/scripts/sq240-emulator-test.sh
+          node --check SQ240_REGRESSION_TEST.js
+          node --check SQ240_RUNTIME_PATCH.js
+          echo 'PASS: V240 runtime, APK patcher, regression test and emulator script syntax.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/35.0.0"
+          } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download accepted V239 APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.239-UNIVERSAL-DWG-LEVEL-BY-LAYER
+          repository: ${{ github.repository }}
+          run-id: 49988995468
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/v239-base
+
+      - name: Verify pinned V239 APK, package, minSdk and signing certificate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$(find "$RUNNER_TEMP/v239-base" -type f -name 'SurveyQuant_v1.0.239_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE" || { find "$RUNNER_TEMP/v239-base" -maxdepth 3 -type f -print; exit 1; }
+          unzip -tq "$BASE"
+          echo 'a508356b2af81ea2a33462559aa3a3fdcba64993c5d1eee37a675d3012b86e1d  '"$BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/v239-badging.txt"
+          grep -Eq "versionCode='239'.*versionName='1\\.0\\.239'" "$RUNNER_TEMP/v239-badging.txt"
+          PACKAGE="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/v239-badging.txt" | head -n 1)"
+          MIN_SDK="$(sed -n "s/^sdkVersion:'\([^']*\)'.*/\1/p" "$RUNNER_TEMP/v239-badging.txt" | head -n 1)"
+          test "$PACKAGE" = "com.surveyquant.app"
+          test "$MIN_SDK" = "21"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE"
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test -n "$BASE_CERT"
+          mkdir -p "$RUNNER_TEMP/v240-build" "$RUNNER_TEMP/v240-release"
+          {
+            echo "BASE_APK=$BASE"
+            echo "BASE_PACKAGE=$PACKAGE"
+            echo "BASE_MIN_SDK=$MIN_SDK"
+            echo "BASE_CERT=$BASE_CERT"
+            echo "BUILD_DIR=$RUNNER_TEMP/v240-build"
+            echo "RELEASE_DIR=$RUNNER_TEMP/v240-release"
+          } >> "$GITHUB_ENV"
+          echo 'PASS: V239 base APK, SHA-256, package ID, minSdk 21 and release signer verified.'
+
+      - name: Patch V239 APK to V240
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 SQ240_PATCH_APK.py \
+            --input-apk "$BASE_APK" \
+            --output-apk "$BUILD_DIR/SurveyQuant_v1.0.240_UNSIGNED.apk"
+          test -s "$BUILD_DIR/SurveyQuant_v1.0.240_UNSIGNED.apk"
+          unzip -tq "$BUILD_DIR/SurveyQuant_v1.0.240_UNSIGNED.apk"
+          python3 - "$BUILD_DIR/SurveyQuant_v1.0.240_UNSIGNED.apk" "$BUILD_DIR/embedded-index.html" <<'PY'
+          import sys, zipfile
+          apk, html = sys.argv[1:]
+          with zipfile.ZipFile(apk) as z:
+              with open(html, 'wb') as f:
+                  f.write(z.read('assets/index.html'))
+          PY
+          node SQ240_REGRESSION_TEST.js "$BUILD_DIR/embedded-index.html" SQ240_RUNTIME_PATCH.js | tee "$BUILD_DIR/v240-regression-test.log"
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BUILD_DIR/SurveyQuant_v1.0.240_UNSIGNED.apk" > "$BUILD_DIR/v240-badging.txt"
+          grep -Eq "versionCode='240'.*versionName='1\\.0\\.240'" "$BUILD_DIR/v240-badging.txt"
+          PACKAGE="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" "$BUILD_DIR/v240-badging.txt" | head -n 1)"
+          MIN_SDK="$(sed -n "s/^sdkVersion:'\([^']*\)'.*/\1/p" "$BUILD_DIR/v240-badging.txt" | head -n 1)"
+          test "$PACKAGE" = "$BASE_PACKAGE"
+          test "$MIN_SDK" = "$BASE_MIN_SDK"
+          grep -q 'CURRENT_VERSION_CODE = 1000240' "$BUILD_DIR/embedded-index.html"
+          echo 'PASS: V240 Android manifest and embedded HTML version metadata verified.'
+
+      - name: Align, sign and verify V240 with the existing release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$BUILD_DIR/SurveyQuant_v1.0.240_ALIGNED.apk"
+          FINAL="$RELEASE_DIR/SurveyQuant_v1.0.240_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$BUILD_DIR/SurveyQuant_v1.0.240_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --out "$FINAL" "$ALIGNED"
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test -n "$NEW_CERT"
+          test "$NEW_CERT" = "$BASE_CERT" || { echo 'FAIL: V240 release signer differs from V239; in-place update would be rejected.'; exit 1; }
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RELEASE_DIR/v240-badging.txt"
+          grep -Eq "versionCode='240'.*versionName='1\\.0\\.240'" "$RELEASE_DIR/v240-badging.txt"
+          unzip -tq "$FINAL"
+          cp "$BUILD_DIR/embedded-index.html" "$RELEASE_DIR/embedded-index.html"
+          cp "$BUILD_DIR/v240-regression-test.log" "$RELEASE_DIR/v240-regression-test.log"
+          cp "$BASE_APK" "$RUNNER_TEMP/v239-base-for-emulator.apk"
+          rm -f "$ALIGNED" "$BUILD_DIR/SurveyQuant_v1.0.240_UNSIGNED.apk" "$STORE"
+          echo 'PASS: V240 aligned, signed with the V239 certificate and ZIP-verified.'
+
+      - name: Enable KVM hardware acceleration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/kvm || { echo 'ERROR: /dev/kvm is unavailable.'; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo chmod 0666 /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+          echo 'PASS: KVM read/write access confirmed.'
+
+      - name: Test V239 to V240 in-place update on Android 15
+        id: emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          script: bash .github/scripts/sq240-emulator-test.sh "$RUNNER_TEMP/v239-base-for-emulator.apk" "$RELEASE_DIR/SurveyQuant_v1.0.240_FREE_ANDROID.apk" "$RELEASE_DIR"
+
+      - name: Record emulator result
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          STATUS="$RELEASE_DIR/emulator-status.txt"
+          if [ ! -s "$STATUS" ]; then
+            if [ "${{ steps.emulator.outcome }}" = "failure" ]; then
+              echo 'V240=FAIL_EMULATOR_OR_IN_PLACE_UPDATE' > "$STATUS"
+            else
+              echo 'V240=NOT_RUN' > "$STATUS"
+            fi
+          fi
+
+      - name: Create Arabic report and SHA-256
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE="$RELEASE_DIR"
+          if [ -s "$RELEASE/SurveyQuant_v1.0.240_FREE_ANDROID.apk" ]; then
+            (cd "$RELEASE" && sha256sum SurveyQuant_v1.0.240_FREE_ANDROID.apk > SHA256SUMS.txt)
+          fi
+          {
+            echo '# SurveyQuant v1.0.240 - Projection Board Integrity + Direct Level by Layer'
+            echo
+            echo '- Built as an in-place update from the accepted V239 APK. Package ID, minSdk 21 and the existing release certificate are retained.'
+            echo '- Projection of point files onto DXF/DWG now checks that the reference drawing has real CAD geometry, retries the explicit full DWG conversion when the first output contains points only, and refuses to export a points-only result.'
+            echo '- Before download, the output is checked against the exact original ENTITIES block, per-entity counts, and the reference board geometry. The board is not reconstructed or redrawn.'
+            echo '- LEVEL BY LAYER: the layer picker now starts from a direct tap on any LINE/POLYLINE in the complete drawing. The selected layer is filled into the dropdown automatically.'
+            echo '- Snap mode keeps the selected snap type/radius and generates levels for picked locations. Meter mode uses the entered interval (default 1.00 m) and automatically runs extraction across eligible paths in the selected layer.'
+            echo '- Regression suite checks every embedded script for syntax, simulates touch selection across multiple Layers, verifies exact custom interval routing, checks reference geometry preservation, and rejects a points-only replacement.'
+            echo
+            echo '## Android 15 emulator update test'
+            cat "$RELEASE/emulator-status.txt" 2>/dev/null || echo 'Not run.'
+            echo
+            echo '## Field verification'
+            echo 'The emulator verifies install/update/launch compatibility, not every proprietary customer drawing. Verify one real DXF and one real DWG from the phone after installation, especially DWG conversions whose writer output can vary by entity type.'
+          } > "$RELEASE/README_V240_AR.md"
+
+      - name: Upload V240 APK, regression logs and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.240-PROJECTION-LEVEL-BY-LAYER
+          path: |
+            ${{ runner.temp }}/v240-release/SurveyQuant_v1.0.240_FREE_ANDROID.apk
+            ${{ runner.temp }}/v240-release/README_V240_AR.md
+            ${{ runner.temp }}/v240-release/SHA256SUMS.txt
+            ${{ runner.temp }}/v240-release/emulator-status.txt
+            ${{ runner.temp }}/v240-release/install-v239-base.txt
+            ${{ runner.temp }}/v240-release/launch-v239-base.txt
+            ${{ runner.temp }}/v240-release/install-v240-over-v239.txt
+            ${{ runner.temp }}/v240-release/launch-v240-after-update.txt
+            ${{ runner.temp }}/v240-release/v239-base-pid.txt
+            ${{ runner.temp }}/v240-release/v240-after-update-pid.txt
+            ${{ runner.temp }}/v240-release/package-v240-final.txt
+            ${{ runner.temp }}/v240-release/activity-top-v240.txt
+            ${{ runner.temp }}/v240-release/logcat-v240-post-launch.txt
+            ${{ runner.temp }}/v240-release/fatal-logcat-v240.txt
+            ${{ runner.temp }}/v240-release/emulator-diagnostic-summary.txt
+            ${{ runner.temp }}/v240-release/surveyquant-v240-emulator.png
+            ${{ runner.temp }}/v240-release/v240-badging.txt
+            ${{ runner.temp }}/v240-release/embedded-index.html
+            ${{ runner.temp }}/v240-release/v240-regression-test.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Final V240 acceptance gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE="$RELEASE_DIR"
+          test -s "$RELEASE/SurveyQuant_v1.0.240_FREE_ANDROID.apk"
+          grep -qx 'V240=PASS' "$RELEASE/emulator-status.txt" || { cat "$RELEASE/emulator-status.txt"; echo 'NOT ACCEPTED: Android 15 install/update/launch test did not pass.'; exit 1; }
+          grep -q 'PASS: direct Layer pick without dropdown selection' "$RELEASE/v240-regression-test.log"
+          grep -q 'PASS: reference ENTITIES byte-preservation' "$RELEASE/v240-regression-test.log"
+          grep -q 'versionCode=.240' "$RELEASE/v240-badging.txt"
+          echo 'ACCEPTED: V240 runtime regressions, signed APK, package metadata, release certificate and Android 15 in-place update/launch gates passed.'
+
+      - name: Publish V240 release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.240
+          name: SurveyQuant v1.0.240 - Projection Board Integrity + Direct Level by Layer
+          body_path: ${{ runner.temp }}/v240-release/README_V240_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            ${{ runner.temp }}/v240-release/SurveyQuant_v1.0.240_FREE_ANDROID.apk
+            ${{ runner.temp }}/v240-release/README_V240_AR.md
+            ${{ runner.temp }}/v240-release/SHA256SUMS.txt
