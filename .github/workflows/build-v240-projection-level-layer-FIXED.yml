@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "SQ240_PATCH_PACKAGE.zip"
+      - "SQ240_PATCH_PACKAGE*.zip"
       - "SQ240_RUNTIME_PATCH.js"
       - "SQ240_PATCH_APK.py"
       - "SQ240_REGRESSION_TEST.js"
@@ -34,17 +34,30 @@ jobs:
       - name: Checkout V240 patch and tests
         uses: actions/checkout@v4
 
+      - name: Initialize V240 output paths before early-failure steps
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "BUILD_DIR=$RUNNER_TEMP/v240-build" >> "$GITHUB_ENV"
+          echo "RELEASE_DIR=$RUNNER_TEMP/v240-release" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/v240-build" "$RUNNER_TEMP/v240-release"
+          echo 'PASS: V240 output directories initialized before package validation.'
+
       - name: Extract the reproducible V240 source package
         shell: bash
         run: |
           set -Eeuo pipefail
-          test -s SQ240_PATCH_PACKAGE.zip
-          unzip -tq SQ240_PATCH_PACKAGE.zip
-          unzip -q -o SQ240_PATCH_PACKAGE.zip -d "$GITHUB_WORKSPACE"
+          PACKAGE="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name 'SQ240_PATCH_PACKAGE*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
+          test -n "$PACKAGE" && test -s "$PACKAGE" || { echo 'ERROR: no SQ240_PATCH_PACKAGE*.zip file found at repository root.'; exit 1; }
+          echo "Using package: $(basename "$PACKAGE")"
+          unzip -tq "$PACKAGE"
+          unzip -q -o "$PACKAGE" -d "$GITHUB_WORKSPACE"
           test -s SQ240_RUNTIME_PATCH.js
+          test -s SQ240_PATCH_APK.py
+          test -s SQ240_REGRESSION_TEST.js
           test -s .github/scripts/sq240-emulator-test.sh
-          grep -Fq 'grant_declared_runtime_permissions' .github/scripts/sq240-emulator-test.sh
-          echo 'PASS: V240 source package ZIP CRC, patch sources and permission-aware emulator test verified.'
+          grep -Fq 'grant_declared_permissions()' .github/scripts/sq240-emulator-test.sh
+          echo 'PASS: V240 source package ZIP CRC, all patch sources and the exact emulator permission function verified.'
 
       - name: Validate V240 sources
         shell: bash
@@ -230,6 +243,8 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          RELEASE_DIR="${RELEASE_DIR:-$RUNNER_TEMP/v240-release}"
+          mkdir -p "$RELEASE_DIR"
           STATUS="$RELEASE_DIR/emulator-status.txt"
           if [ ! -s "$STATUS" ]; then
             if [ "${{ steps.emulator.outcome }}" = "failure" ]; then
@@ -244,7 +259,8 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          RELEASE="$RELEASE_DIR"
+          RELEASE="${RELEASE_DIR:-$RUNNER_TEMP/v240-release}"
+          mkdir -p "$RELEASE"
           if [ -s "$RELEASE/SurveyQuant_v1.0.240_FREE_ANDROID.apk" ]; then
             (cd "$RELEASE" && sha256sum SurveyQuant_v1.0.240_FREE_ANDROID.apk > SHA256SUMS.txt)
           fi
