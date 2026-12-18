@@ -1,0 +1,692 @@
+name: Build SurveyQuant v1.0.246 - Repeating Update Prompt Fix
+run-name: SurveyQuant V246 Workflow-Only Update Guard Fix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-v246-update-prompt-fix.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v246-update-guard-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-release-v246:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+      V245_RUN_ID: "50265987206"
+      V245_ARTIFACT_NAME: "SurveyQuant-v1.0.245-REFERENCE-ENTITIES-PROJECTION-FIX"
+      V245_APK_SHA256: "b7123f2ac99ac33f8136fadfc0e29d7c04813baf4ad629252a6d668aa4e07f58"
+      RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare self-contained patch and test tools from this workflow
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE_DIR="$RUNNER_TEMP/sq246-workflow-tools"
+          rm -rf "$PACKAGE_DIR"
+          mkdir -p "$PACKAGE_DIR"
+          cat > "$PACKAGE_DIR/SQ246_PATCH_APK.py" <<'PY'
+          #!/usr/bin/env python3
+          """Patch accepted SurveyQuant V245 to V246.
+          
+          Fixes the repeated mandatory-update dialog by keeping Android manifest
+          versionCode/versionName and the in-app update guard CURRENT_VERSION_CODE in
+          lockstep. The accepted V245 ENTITIES projection repair is preserved.
+          Only assets/index.html and AndroidManifest.xml are modified.
+          """
+          from __future__ import annotations
+          import argparse, json, re, struct, zipfile
+          from pathlib import Path
+          
+          def u16(data, off): return struct.unpack_from('<H', data, off)[0]
+          def u32(data, off): return struct.unpack_from('<I', data, off)[0]
+          def put_u32(data, off, value): struct.pack_into('<I', data, off, value)
+          def length8(data, pos):
+              first=data[pos]
+              if first & 0x80: return ((first & 0x7F)<<8)|data[pos+1], pos+2
+              return first,pos+1
+          def length16(data,pos):
+              first=u16(data,pos)
+              if first & 0x8000: return ((first & 0x7FFF)<<16)|u16(data,pos+2),pos+4
+              return first,pos+2
+          def read_string_pool(data, off):
+              count=u32(data,off+8); flags=u32(data,off+16); start=u32(data,off+20)
+              utf8=bool(flags&0x100); offsets=off+28; out=[]
+              for i in range(count):
+                  rel=u32(data,offsets+i*4); pos=off+start+rel
+                  if utf8:
+                      _,pos=length8(data,pos); n,pos=length8(data,pos)
+                      out.append(data[pos:pos+n].decode('utf-8',errors='replace'))
+                  else:
+                      n,pos=length16(data,pos)
+                      out.append(data[pos:pos+n*2].decode('utf-16le',errors='replace'))
+              return out
+          
+          def patch_manifest(manifest):
+              if len(manifest)<8 or u16(manifest,0)!=0x0003:
+                  raise ValueError('AndroidManifest.xml is not binary Android XML')
+              data=bytearray(manifest); total=u32(data,4)
+              if total>len(data): raise ValueError('Manifest chunk size exceeds file length')
+              strings=[]; found_pool=False; pos=u16(data,2)
+              while pos+8<=total:
+                  typ=u16(data,pos); size=u32(data,pos+4)
+                  if size<8 or pos+size>total: raise ValueError(f'Invalid manifest chunk at {pos}')
+                  if typ==0x0001: strings=read_string_pool(bytes(data),pos); found_pool=True
+                  pos+=size
+              if not found_pool: raise ValueError('Manifest string pool missing')
+              changed=0; pos=u16(data,2)
+              while pos+8<=total:
+                  typ=u16(data,pos); header=u16(data,pos+2); size=u32(data,pos+4)
+                  if typ==0x0102:
+                      if header<16 or size<header+20: raise ValueError('Malformed start-element manifest chunk')
+                      ext=pos+16; attr_start=u16(data,ext+8); attr_size=u16(data,ext+10); count=u16(data,ext+12)
+                      if attr_size<20: raise ValueError('Unsupported manifest attribute size')
+                      attrs=ext+attr_start
+                      for i in range(count):
+                          off=attrs+i*attr_size; idx=u32(data,off+4)
+                          name=strings[idx] if idx<len(strings) else ''
+                          if name=='versionCode':
+                              if data[off+15] not in (0x10,0x11): raise ValueError('versionCode is not integer typed')
+                              old=u32(data,off+16)
+                              if old!=245: raise ValueError(f'Expected V245 manifest versionCode 245, found {old}')
+                              put_u32(data,off+16,246); changed+=1
+                  pos+=size
+              if changed!=1: raise ValueError(f'Expected one android:versionCode attribute, changed {changed}')
+              old='1.0.245'.encode('utf-16le'); new='1.0.246'.encode('utf-16le')
+              count=data.count(old)
+              if count!=1: raise ValueError(f'Expected one manifest versionName 1.0.245, found {count}')
+              at=data.index(old); data[at:at+len(old)]=new
+              return bytes(data)
+          
+          def patch_html(html):
+              # The accepted V245 package contains the repaired ENTITIES section parser.
+              if 'root.sqDxfPairsWithOffsets(source)' not in html or "root.sqFindDxfSection(pairs, 'ENTITIES')" not in html:
+                  raise ValueError('V245 ENTITIES projection repair is missing from the baseline APK')
+              if "https://api.github.com/repos/aboabdalla72229-hash/SurveyQuantAndroid_v1.0.57/releases/latest" not in html:
+                  raise ValueError('Unexpected in-app release API; refusing to patch an unknown update source')
+              pattern=re.compile(r'const\s+CURRENT_VERSION_CODE\s*=\s*(\d+)\s*;')
+              matches=pattern.findall(html)
+              if matches!=['1000244']:
+                  raise ValueError(f'Expected one stale V245 update guard value 1000244, found {matches!r}')
+              updated,count=pattern.subn('const CURRENT_VERSION_CODE = 1000246;',html,count=1)
+              if count!=1: raise ValueError(f'Expected exactly one update guard replacement, got {count}')
+              if pattern.findall(updated)!=['1000246'] or 'CURRENT_VERSION_CODE = 1000244' in updated:
+                  raise ValueError('Internal update guard did not move cleanly to V246')
+              if 'if(latest<=CURRENT_VERSION_CODE)return;' not in updated:
+                  raise ValueError('Expected mandatory-update comparison was changed; refusing unsafe patch')
+              if 'function parseVersion(tag)' not in updated:
+                  raise ValueError('Update tag parser not found')
+              return updated
+          
+          def is_signature(name):
+              u=name.upper()
+              return u.startswith('META-INF/') and u.endswith(('.RSA','.DSA','.EC','.SF','MANIFEST.MF'))
+          
+          def main():
+              ap=argparse.ArgumentParser()
+              ap.add_argument('--base-apk',required=True,type=Path)
+              ap.add_argument('--output-apk',required=True,type=Path)
+              ap.add_argument('--report',required=True,type=Path)
+              a=ap.parse_args()
+              if not a.base_apk.is_file(): raise SystemExit(f'V245 base APK not found: {a.base_apk}')
+              a.output_apk.parent.mkdir(parents=True,exist_ok=True)
+              with zipfile.ZipFile(a.base_apk) as src:
+                  bad=src.testzip()
+                  if bad: raise SystemExit(f'V245 base ZIP CRC failure: {bad}')
+                  if not {'assets/index.html','AndroidManifest.xml'}.issubset(src.namelist()):
+                      raise SystemExit('V245 base APK is missing index.html or AndroidManifest.xml')
+                  original_html=src.read('assets/index.html').decode('utf-8')
+                  updated_html=patch_html(original_html)
+                  updated_manifest=patch_manifest(src.read('AndroidManifest.xml'))
+                  with zipfile.ZipFile(a.output_apk,'w',allowZip64=True) as dst:
+                      dst.comment=src.comment
+                      for info in src.infolist():
+                          if is_signature(info.filename): continue
+                          if info.filename=='assets/index.html': payload=updated_html.encode('utf-8')
+                          elif info.filename=='AndroidManifest.xml': payload=updated_manifest
+                          else: payload=src.read(info.filename)
+                          z=zipfile.ZipInfo(info.filename,info.date_time)
+                          z.compress_type=info.compress_type; z.comment=info.comment; z.extra=info.extra
+                          z.internal_attr=info.internal_attr; z.external_attr=info.external_attr; z.create_system=info.create_system
+                          dst.writestr(z,payload,compress_type=info.compress_type,compresslevel=6 if info.compress_type==zipfile.ZIP_DEFLATED else None)
+              with zipfile.ZipFile(a.output_apk) as check:
+                  bad=check.testzip()
+                  if bad: raise SystemExit(f'V246 output ZIP CRC failure: {bad}')
+                  html2=check.read('assets/index.html').decode('utf-8')
+                  if re.findall(r'const\s+CURRENT_VERSION_CODE\s*=\s*(\d+)\s*;',html2)!=['1000246']:
+                      raise SystemExit('V246 internal update guard verification failed')
+                  if check.read('AndroidManifest.xml').count('1.0.246'.encode('utf-16le'))!=1:
+                      raise SystemExit('V246 manifest versionName verification failed')
+                  report={'base':str(a.base_apk),'output':str(a.output_apk),'androidVersionCode':246,
+                          'androidVersionName':'1.0.246','internalUpdateVersionCode':1000246,
+                          'internalUpdateGuardReplacement':1,'entitiesProjectionRepair':'PRESERVED',
+                          'htmlBytes':len(updated_html.encode()),'zipEntries':len(check.namelist()),
+                          'zipTest':'PASS','onlyModifiedPayloads':['assets/index.html','AndroidManifest.xml']}
+              a.report.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+              print(json.dumps(report,ensure_ascii=False,indent=2))
+              print('PASS: V246 APK patched; Android and internal update versions now agree.')
+          if __name__=='__main__': main()
+          PY
+          cat > "$PACKAGE_DIR/SQ246_UPDATE_GUARD_TEST.js" <<'JS'
+          #!/usr/bin/env node
+          'use strict';
+          const fs=require('fs');
+          const assert=require('assert');
+          const html=fs.readFileSync(process.argv[2],'utf8');
+          const constants=[...html.matchAll(/const\s+CURRENT_VERSION_CODE\s*=\s*(\d+)\s*;/g)].map(m=>Number(m[1]));
+          assert.deepStrictEqual(constants,[1000246],'Exactly one in-app version constant must be 1000246');
+          assert(!html.includes('CURRENT_VERSION_CODE = 1000244'),'Stale V244 update guard remains');
+          assert(html.includes("if(latest<=CURRENT_VERSION_CODE)return;"),'Expected mandatory update comparison missing');
+          assert(html.includes("https://api.github.com/repos/aboabdalla72229-hash/SurveyQuantAndroid_v1.0.57/releases/latest"),'Release API source unexpectedly changed');
+          function parseVersion(tag){const m=String(tag||'').match(/(\d+)\.(\d+)\.(\d+)/);return m?Number(m[1])*1000000+Number(m[2])*1000+Number(m[3]):0;}
+          const current=constants[0];
+          assert.strictEqual(parseVersion('v1.0.245'),1000245);
+          assert.strictEqual(parseVersion('v1.0.246'),1000246);
+          assert.strictEqual(parseVersion('v1.0.247'),1000247);
+          assert(parseVersion('v1.0.245')<=current,'V245 should not trigger a prompt');
+          assert(parseVersion('v1.0.246')<=current,'V246 must not trigger a prompt after V246 is installed');
+          assert(parseVersion('v1.0.247')>current,'A genuine newer V247 must still trigger a prompt');
+          assert(html.includes('root.sqDxfPairsWithOffsets(source)'), 'Existing V245 ENTITIES parser fix was lost');
+          assert(html.includes("root.sqFindDxfSection(pairs, 'ENTITIES')"), 'Existing V245 ENTITIES section lookup was lost');
+          console.log('PASS: installed V246 matches latest v1.0.246 and cannot prompt itself again.');
+          console.log('PASS: older V245 does not prompt; newer V247 still prompts.');
+          console.log('PASS: accepted ENTITIES projection repair remains embedded.');
+          console.log('ACCEPTED: SQ246 update-guard regression tests passed.');
+          JS
+          cat > "$PACKAGE_DIR/SQ246_ENTITIES_REGRESSION_TEST.js" <<'JS'
+          'use strict';
+          const fs = require('fs');
+          const vm = require('vm');
+          const assert = require('assert');
+          const htmlPath = process.argv[2];
+          if (!htmlPath || !fs.existsSync(htmlPath)) throw new Error('Usage: node SQ246_ENTITIES_REGRESSION_TEST.js <patched-index.html>');
+          const html = fs.readFileSync(htmlPath, 'utf8');
+          function extractFunction(name) {
+            const lines = html.split(/\r?\n/);
+            const hits = lines.map((line,i) => line.includes('function ' + name + '(') ? i : -1).filter(i => i >= 0);
+            const index = name === 'verifyReferenceEntitiesPreserved' ? hits[hits.length - 1] : hits[0];
+            if (index < 0) throw new Error('Production function not found: ' + name);
+            const line = lines[index];
+            const indent = (line.match(/^[ \t]*/) || [''])[0];
+            let end = index + 1;
+            while (end < lines.length && lines[end] !== indent + '}') end++;
+            if (end >= lines.length) throw new Error('Could not find function boundary: ' + name);
+            return lines.slice(index, end + 1).join('\n');
+          }
+          
+          const pairScanner = extractFunction('sqDxfPairsWithOffsets');
+          const sectionFinder = extractFunction('sqFindDxfSection');
+          const entitySection = extractFunction('entitySection');
+          const countEntities = extractFunction('countEntities');
+          const verifyReferenceEntitiesPreserved = extractFunction('verifyReferenceEntitiesPreserved');
+          const decodeDxf = extractFunction('decodeDxf');
+          const drawSet = "const DRAW_TYPES = new Set(['LINE','LWPOLYLINE','POLYLINE','POLYLINE2D','POLYLINE3D','ARC','CIRCLE','ELLIPSE','SPLINE','3DFACE','SOLID','TRACE','HATCH','INSERT','DIMENSION']);";
+          const factory = new Function('root', drawSet + '\n' + pairScanner + '\n' + sectionFinder + '\n' + entitySection + '\n' + countEntities + '\n' + decodeDxf + '\n' + verifyReferenceEntitiesPreserved + '\nreturn {entitySection,countEntities,verifyReferenceEntitiesPreserved};');
+          const root = { sqDxfPairsWithOffsets: null, sqFindDxfSection: null };
+          // The global helpers are function declarations in the app's first classic script.
+          root.sqDxfPairsWithOffsets = vm.runInNewContext('(' + pairScanner + ')');
+          root.sqFindDxfSection = vm.runInNewContext('(' + sectionFinder + ')');
+          const api = factory(root);
+          function makeDxf(eol, padded, entityCount=51) {
+            const p = s => padded ? '  ' + s + '  ' : s;
+            const lines = [];
+            const pair = (c,v) => { lines.push(p(c), p(v)); };
+            pair('0','SECTION'); pair('2','ENTITIES');
+            for (let i=0;i<entityCount;i++) {
+              pair('0','LINE'); pair('8','ROAD'); pair('10',String(i)); pair('20','0'); pair('11',String(i+1)); pair('21','1');
+            }
+            pair('0','ENDSEC'); pair('0','EOF');
+            return lines.join(eol) + eol;
+          }
+          function addPointsBeforeEndsec(source, eol, count=3306) {
+            const pairs = root.sqDxfPairsWithOffsets(source);
+            const section = root.sqFindDxfSection(pairs, 'ENTITIES');
+            assert(section && section.endSec, 'ENTITIES section should parse');
+            const records = [];
+            for (let i=0;i<count;i++) records.push('0','POINT','8','SURVEY_POINTS','10',String(i+0.125),'20',String(i+0.25),'30','0');
+            return source.slice(0, section.endSec.start) + records.join(eol) + eol + source.slice(section.endSec.start);
+          }
+          for (const [label,eol,padded] of [['LF','\n',false],['CRLF','\r\n',false],['padded-CRLF','\r\n',true],['padded-LF','\n',true]]) {
+            const base = makeDxf(eol,padded,51);
+            const parsed = api.entitySection(base);
+            assert.strictEqual(parsed.block, base.slice(parsed.start, parsed.end), label + ': returned block offsets');
+            assert(parsed.block.includes('LINE'), label + ': original entity records visible');
+            const merged = addPointsBeforeEndsec(base,eol,3306);
+            const verified = api.entitySection(merged);
+            assert(merged.includes(parsed.block), label + ': original raw ENTITIES section prefix must remain exact');
+            const beforeCounts = api.countEntities(parsed.section);
+            const afterCounts = api.countEntities(verified.section);
+            assert.strictEqual(beforeCounts.LINE,51,label+': count original lines');
+            assert.strictEqual(afterCounts.LINE,51,label+': no original line lost');
+            assert.strictEqual(afterCounts.POINT,3306,label+': all survey points added');
+            const verification = api.verifyReferenceEntitiesPreserved(new Uint8Array(Buffer.from(base,'latin1')), new Uint8Array(Buffer.from(merged,'latin1')));
+            assert.strictEqual(verification.baseGeometry,51,label+': production geometry guard baseline');
+            assert.strictEqual(verification.outGeometry,51,label+': production geometry guard output');
+            assert(verification.outTotal > verification.baseTotal,label+': production integrity guard must detect added survey entities');
+            console.log('PASS: '+label+' ENTITIES parsing, byte-prefix preservation, production integrity guard, 51 original LINE + 3306 POINT records');
+          }
+          assert.throws(()=>api.entitySection('0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF\n'),/ENTITIES كامل/,'missing ENTITIES should remain rejected');
+          assert.throws(()=>api.entitySection('0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n'),/ENTITIES كامل|غير مغلق/,'truncated ENTITIES should remain rejected');
+          assert.throws(()=>api.entitySection('0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n'),/ENTITIES كامل|غير مغلق/,'missing ENDSEC must be rejected');
+          console.log('PASS: genuinely missing or truncated ENTITIES sections remain rejected safely');
+          console.log('ACCEPTED: SQ246 production ENTITIES projection regression tests passed.');
+          JS
+          cat > "$PACKAGE_DIR/SQ246_VALIDATE_HTML_SCRIPTS.py" <<'PY'
+          #!/usr/bin/env python3
+          from __future__ import annotations
+          import re, subprocess, sys, tempfile
+          from pathlib import Path
+          html_path=Path(sys.argv[1])
+          html=html_path.read_text(encoding='utf-8')
+          script_re=re.compile(r'<script\b([^>]*)>([\s\S]*?)</script\s*>',re.I)
+          checked=0
+          with tempfile.TemporaryDirectory(prefix='sq246-js-') as td:
+              for i,m in enumerate(script_re.finditer(html)):
+                  attrs,body=m.group(1),m.group(2)
+                  if re.search(r'\bsrc\s*=',attrs,re.I): continue
+                  typ=re.search(r'\btype\s*=\s*["\']([^"\']+)',attrs,re.I)
+                  script_type=typ.group(1).lower() if typ else ''
+                  if script_type and script_type not in ('text/javascript','application/javascript','module','text/ecmascript','application/ecmascript'):
+                      continue
+                  if not body.strip(): continue
+                  p=Path(td)/f'inline-{i}.js'
+                  p.write_text(body,encoding='utf-8')
+                  r=subprocess.run(['node','--check',str(p)],text=True,capture_output=True)
+                  if r.returncode:
+                      raise SystemExit(f'FAIL: inline script #{i}:\n{r.stdout}{r.stderr}')
+                  checked+=1
+          if checked < 10:
+              raise SystemExit(f'FAIL: suspiciously few inline scripts checked ({checked})')
+          print(f'PASS: Node syntax verified for {checked} inline JavaScript blocks.')
+          PY
+          cat > "$PACKAGE_DIR/SQ246_VERIFY_APK_PRESERVATION.py" <<'PY'
+          #!/usr/bin/env python3
+          """Stream-verify that V246 changes only the HTML payload and manifest."""
+          from __future__ import annotations
+          import hashlib, json, sys, zipfile
+          from pathlib import Path
+          
+          base, patched = map(Path, sys.argv[1:3])
+          allowed = {'assets/index.html', 'AndroidManifest.xml'}
+          def is_signature(name: str) -> bool:
+              u=name.upper()
+              return u.startswith('META-INF/') and u.endswith(('.RSA','.DSA','.EC','.SF','MANIFEST.MF'))
+          def digest(zf: zipfile.ZipFile, name: str) -> tuple[str,int]:
+              h=hashlib.sha256(); total=0
+              with zf.open(name,'r') as stream:
+                  while True:
+                      chunk=stream.read(1024*1024)
+                      if not chunk: break
+                      h.update(chunk); total+=len(chunk)
+              return h.hexdigest(),total
+          with zipfile.ZipFile(base,'r') as a, zipfile.ZipFile(patched,'r') as b:
+              an=set(a.namelist()); bn=set(b.namelist())
+              expected={n for n in an if not is_signature(n)}
+              if expected!=bn:
+                  raise SystemExit('FAIL: APK member set changed: missing='+repr(sorted(expected-bn)[:20])+' extra='+repr(sorted(bn-expected)[:20]))
+              checked=0; dex=0
+              for name in sorted(expected-allowed):
+                  ha,sa=digest(a,name); hb,sb=digest(b,name)
+                  if sa!=sb or ha!=hb:
+                      raise SystemExit('FAIL: non-target APK payload changed: '+name)
+                  checked+=1
+                  if name.lower().endswith('.dex'): dex+=1
+              # Read target entries to force decompression and CRC checking too.
+              for name in sorted(allowed):
+                  if name not in an or name not in bn: raise SystemExit('FAIL: required target entry missing: '+name)
+                  digest(a,name); digest(b,name)
+              print(json.dumps({'result':'PASS','preservedEntries':checked,'dexFilesByteIdentical':dex,
+                                'changedEntries':sorted(allowed),'removedSignatureEntries':len(an-expected),
+                                'streamedSHA256':'PASS','zipCRC':'PASS'},indent=2))
+          PY
+          cat > "$PACKAGE_DIR/SQ246_ANDROID15_TEST.sh" <<'SH'
+          #!/usr/bin/env bash
+          # Install V245 then update in-place to V246 on Android 15; verify launch and version.
+          set -Eeuo pipefail
+          if [[ $# -ne 3 ]]; then echo "Usage: $0 <v245-base.apk> <v246-final.apk> <diagnostics-dir>" >&2; exit 64; fi
+          BASE="$1"; FINAL="$2"; DIAG="$3"; PKG="com.surveyquant.app"
+          [[ -s "$BASE" ]] || { echo "Missing V245 baseline: $BASE" >&2; exit 10; }
+          [[ -s "$FINAL" ]] || { echo "Missing V246 APK: $FINAL" >&2; exit 11; }
+          mkdir -p "$DIAG"
+          fail(){ local state="$1"; shift; printf '%s\n' "$state" > "$DIAG/emulator-status.txt"; adb logcat -d -v time > "$DIAG/logcat-full.txt" 2>&1 || true; adb logcat -d -v time -s AndroidRuntime:E > "$DIAG/android-runtime-errors.txt" 2>&1 || true; echo "$*" >&2; exit 1; }
+          adb wait-for-device
+          BOOTED=""
+          for attempt in $(seq 1 60); do BOOTED="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"; [[ "$BOOTED" == 1 ]] && break; sleep 2; done
+          [[ "$BOOTED" == 1 ]] || fail V246_API35=FAIL_BOOT 'Android emulator did not boot.'
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb install "$BASE"
+          adb shell am force-stop "$PKG"
+          adb install -r "$FINAL"
+          adb shell monkey -p "$PKG" 1
+          PID=""
+          for attempt in $(seq 1 45); do PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"; [[ "$PID" =~ ^[0-9]+$ ]] && break; sleep 2; done
+          [[ "$PID" =~ ^[0-9]+$ ]] || fail V246_API35=FAIL_LAUNCH 'SurveyQuant did not remain running after update.'
+          adb shell dumpsys package "$PKG" > "$DIAG/package-dump.txt"
+          grep -Eq 'versionCode=246([[:space:]]|$)' "$DIAG/package-dump.txt" || fail V246_API35=FAIL_VERSION 'Installed package manager versionCode is not 246.'
+          adb logcat -d -v time > "$DIAG/logcat-full.txt"
+          adb logcat -d -v time -s AndroidRuntime:E > "$DIAG/android-runtime-errors.txt"
+          if grep -Eq 'FATAL EXCEPTION|Process: com\.surveyquant\.app, PID:|Unable to start activity' "$DIAG/android-runtime-errors.txt"; then fail V246_API35=FAIL_RUNTIME 'Fatal Android runtime exception detected.'; fi
+          adb shell dumpsys activity activities > "$DIAG/activities.txt"
+          grep -q "$PKG" "$DIAG/activities.txt" || fail V246_API35=FAIL_ACTIVITY 'SurveyQuant activity not present after launch.'
+          printf 'V246_API35=PASS PID=%s VERSION=246\n' "$PID" | tee "$DIAG/emulator-status.txt"
+          SH
+          cat > "$PACKAGE_DIR/README_V246_AR.md" <<'MD'
+          # SurveyQuant v1.0.246 - Fix Repeating Update Prompt
+          
+          - إصلاح تكرار رسالة «يتوفر تحديث إلزامي» بعد تثبيت الإصدار 245.
+          - توحيد رقم إصدار Android (246) مع CURRENT_VERSION_CODE الداخلي (1000246) الذي يستخدمه فاحص GitHub Releases.
+          - منع مطالبة الإصدار 246 بتثبيت نفسه مرة أخرى، مع استمرار اكتشاف أي إصدار أحدث مثل 247.
+          - الاحتفاظ بإصلاح قراءة ENTITIES وإسقاط النقاط الذي أُضيف في V245.
+          - لا يتم تغيير ملفات DEX أو موارد Android أو مكتبات CAD؛ التغيير محصور في assets/index.html و AndroidManifest.xml.
+          - اختبار regression خاص بمقارنة الإصدارات، واختبارات ENTITIES، وفحص سلامة APK، وتحديث فعلي من V245 إلى V246 على Android 15.
+          MD
+          python3 -m py_compile "$PACKAGE_DIR/SQ246_PATCH_APK.py" "$PACKAGE_DIR/SQ246_VALIDATE_HTML_SCRIPTS.py" "$PACKAGE_DIR/SQ246_VERIFY_APK_PRESERVATION.py"
+          node --check "$PACKAGE_DIR/SQ246_UPDATE_GUARD_TEST.js"
+          node --check "$PACKAGE_DIR/SQ246_ENTITIES_REGRESSION_TEST.js"
+          bash -n "$PACKAGE_DIR/SQ246_ANDROID15_TEST.sh"
+          test -s "$PACKAGE_DIR/README_V246_AR.md"
+          echo "SQ246_PACKAGE_DIR=$PACKAGE_DIR" >> "$GITHUB_ENV"
+          echo 'PASS: all V246 patch/test tools embedded in the workflow; no external ZIP package is required.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/35.0.0"
+          } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download accepted V245 APK baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.V245_ARTIFACT_NAME }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.V245_RUN_ID }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq246-v245-base
+
+      - name: Verify exact V245 baseline, app identity and release signer
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/sq246-build" "$RUNNER_TEMP/sq246-release"
+          BASE="$(find "$RUNNER_TEMP/sq246-v245-base" -type f -name 'SurveyQuant_v1.0.245_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE" || { find "$RUNNER_TEMP/sq246-v245-base" -maxdepth 3 -type f -printf '%P (%s bytes)\n'; exit 1; }
+          echo "$V245_APK_SHA256  $BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/sq246-build/v245-badging.txt"
+          grep -Eq "versionCode='245'.*versionName='1\\.0\\.245'" "$RUNNER_TEMP/sq246-build/v245-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq246-build/v245-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq246-build/v245-badging.txt"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE" > "$RUNNER_TEMP/sq246-build/v245-signature-verification.txt" 2>&1
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$BASE_CERT" = "$RELEASE_CERT_SHA256" || { echo "Unexpected V245 signer: $BASE_CERT"; exit 1; }
+          cp "$BASE" "$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.245_BASE.apk"
+          cp "$RUNNER_TEMP/sq246-build/v245-badging.txt" "$RUNNER_TEMP/sq246-release/v245-badging.txt"
+          echo "BASE_CERT=$BASE_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: V245 SHA-256, package ID, minSdk and release certificate verified.'
+
+      - name: Patch V245 to V246 and synchronize the in-app update guard
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$SQ246_PACKAGE_DIR/SQ246_PATCH_APK.py" \
+            --base-apk "$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.245_BASE.apk" \
+            --output-apk "$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.246_UNSIGNED.apk" \
+            --report "$RUNNER_TEMP/sq246-release/SQ246_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq246-build/patch-report.log"
+          cp "$RUNNER_TEMP/sq246-build/patch-report.log" "$RUNNER_TEMP/sq246-release/patch-report.log"
+          python3 -m py_compile "$SQ246_PACKAGE_DIR/SQ246_PATCH_APK.py" "$SQ246_PACKAGE_DIR/SQ246_VALIDATE_HTML_SCRIPTS.py" "$SQ246_PACKAGE_DIR/SQ246_VERIFY_APK_PRESERVATION.py"
+          node --check "$SQ246_PACKAGE_DIR/SQ246_ENTITIES_REGRESSION_TEST.js"
+          node --check "$SQ246_PACKAGE_DIR/SQ246_UPDATE_GUARD_TEST.js"
+          unzip -tq "$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.246_UNSIGNED.apk"
+          unzip -p "$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.246_UNSIGNED.apk" assets/index.html > "$RUNNER_TEMP/sq246-build/v246-index.html"
+          test -s "$RUNNER_TEMP/sq246-build/v246-index.html"
+          echo 'PASS: V246 APK patch and archive CRC validation completed.'
+
+      - name: Retest accepted ENTITIES parsing and point projection preservation
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node "$SQ246_PACKAGE_DIR/SQ246_ENTITIES_REGRESSION_TEST.js" "$RUNNER_TEMP/sq246-build/v246-index.html" | tee "$RUNNER_TEMP/sq246-release/sq246-regression-test.log"
+          grep -q 'ACCEPTED: SQ246 production ENTITIES projection regression tests passed.' "$RUNNER_TEMP/sq246-release/sq246-regression-test.log"
+
+      - name: Verify in-app update guard matches V246 and cannot prompt itself
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node "$SQ246_PACKAGE_DIR/SQ246_UPDATE_GUARD_TEST.js" "$RUNNER_TEMP/sq246-build/v246-index.html" | tee "$RUNNER_TEMP/sq246-release/update-guard-test.log"
+          grep -q 'ACCEPTED: SQ246 update-guard regression tests passed.' "$RUNNER_TEMP/sq246-release/update-guard-test.log"
+
+      - name: Validate every embedded application JavaScript block
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$SQ246_PACKAGE_DIR/SQ246_VALIDATE_HTML_SCRIPTS.py" "$RUNNER_TEMP/sq246-build/v246-index.html" | tee "$RUNNER_TEMP/sq246-release/inline-script-syntax.log"
+          grep -q 'PASS: Node syntax verified' "$RUNNER_TEMP/sq246-release/inline-script-syntax.log"
+
+      - name: Verify all non-target APK payloads remain byte-identical
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$SQ246_PACKAGE_DIR/SQ246_VERIFY_APK_PRESERVATION.py" \
+            "$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.245_BASE.apk" \
+            "$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.246_UNSIGNED.apk" | tee "$RUNNER_TEMP/sq246-release/preservation-check.log"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq246-release/preservation-check.log"
+
+      - name: Align, sign and verify V246 with the established release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.246_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq246-release/SurveyQuant_v1.0.246_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$RUNNER_TEMP/sq246-build/SurveyQuant_v1.0.246_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "$FINAL" "$ALIGNED"
+          test ! -s "$FINAL.idsig" || { echo 'FAIL: unexpected v4 .idsig file.'; exit 1; }
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RUNNER_TEMP/sq246-release/apk-signature-verification.txt" 2>&1
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RUNNER_TEMP/sq246-release/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/sq246-release/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/sq246-release/apk-signature-verification.txt"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$NEW_CERT" = "$BASE_CERT" || { echo "FAIL: V246 signer differs from V245: $NEW_CERT"; exit 1; }
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq246-release/v246-badging.txt"
+          grep -Eq "versionCode='246'.*versionName='1\\.0\\.246'" "$RUNNER_TEMP/sq246-release/v246-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq246-release/v246-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq246-release/v246-badging.txt"
+          unzip -tq "$FINAL"
+          (cd "$RUNNER_TEMP/sq246-release" && sha256sum SurveyQuant_v1.0.246_FREE_ANDROID.apk > SHA256SUMS.txt)
+          rm -f "$ALIGNED" "$STORE"
+          echo "NEW_CERT=$NEW_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: V246 aligned, signed, signature-matched and archive-verified.'
+
+      - name: Confirm KVM availability
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/kvm || { echo 'ERROR: /dev/kvm is unavailable.'; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo chmod 0666 /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+          echo 'PASS: KVM read/write access confirmed.'
+
+      - name: Install V245 and update to V246 on Android 15 API 35
+        id: android15
+        uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
+        env:
+          SQ246_BASE_APK: ${{ runner.temp }}/sq246-build/SurveyQuant_v1.0.245_BASE.apk
+          SQ246_FINAL_APK: ${{ runner.temp }}/sq246-release/SurveyQuant_v1.0.246_FREE_ANDROID.apk
+          SQ246_ANDROID15_DIR: ${{ runner.temp }}/sq246-release/android15
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          # A one-line invocation is deliberate: this action forwards its script
+          # through sh -c. Keep the actual logic in a packaged Bash script.
+          script: bash "$SQ246_PACKAGE_DIR/SQ246_ANDROID15_TEST.sh" "$SQ246_BASE_APK" "$SQ246_FINAL_APK" "$SQ246_ANDROID15_DIR"
+
+      - name: Record Android 15 result
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/sq246-release/android15"
+          if [ ! -s "$RUNNER_TEMP/sq246-release/android15/emulator-status.txt" ]; then
+            if [ "${{ steps.android15.outcome }}" = 'failure' ]; then
+              echo 'V246_API35=FAIL_INSTALL_UPDATE_OR_LAUNCH' > "$RUNNER_TEMP/sq246-release/android15/emulator-status.txt"
+            else
+              echo 'V246_API35=NOT_RUN' > "$RUNNER_TEMP/sq246-release/android15/emulator-status.txt"
+            fi
+          fi
+
+      - name: Prepare Arabic release notes and build report
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE_DIR="$RUNNER_TEMP/sq246-release"
+          mkdir -p "$RELEASE_DIR"
+          if [ -s "$SQ246_PACKAGE_DIR/README_V246_AR.md" ]; then
+            cp "$SQ246_PACKAGE_DIR/README_V246_AR.md" "$RELEASE_DIR/README_V246_AR.md"
+          else
+            printf '# SurveyQuant v1.0.246\n\nRepeating mandatory-update prompt fix.\n' > "$RELEASE_DIR/README_V246_AR.md"
+          fi
+          if [ -s "$RELEASE_DIR/SurveyQuant_v1.0.246_FREE_ANDROID.apk" ]; then
+            (cd "$RELEASE_DIR" && sha256sum SurveyQuant_v1.0.246_FREE_ANDROID.apk > SHA256SUMS.txt)
+          fi
+
+      - name: Upload V246 APK and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.246-UPDATE-GUARD-ENTITIES-PRESERVATION
+          path: |
+            ${{ runner.temp }}/sq246-release/SurveyQuant_v1.0.246_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq246-release/README_V246_AR.md
+            ${{ runner.temp }}/sq246-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq246-release/SQ246_PATCH_REPORT.json
+            ${{ runner.temp }}/sq246-release/patch-report.log
+            ${{ runner.temp }}/sq246-release/sq246-regression-test.log
+            ${{ runner.temp }}/sq246-release/update-guard-test.log
+            ${{ runner.temp }}/sq246-release/inline-script-syntax.log
+            ${{ runner.temp }}/sq246-release/preservation-check.log
+            ${{ runner.temp }}/sq246-release/apk-signature-verification.txt
+            ${{ runner.temp }}/sq246-release/v245-badging.txt
+            ${{ runner.temp }}/sq246-release/v246-badging.txt
+            ${{ runner.temp }}/sq246-release/android15/**
+            ${{ github.workspace }}/.github/workflows/build-v246-update-prompt-fix.yml
+            ${{ runner.temp }}/sq246-workflow-tools/SQ246_ANDROID15_TEST.sh
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Final V246 acceptance gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE_DIR="$RUNNER_TEMP/sq246-release"
+          test -s "$RELEASE_DIR/SurveyQuant_v1.0.246_FREE_ANDROID.apk"
+          test -s "$RELEASE_DIR/SHA256SUMS.txt"
+          grep -q 'ACCEPTED: SQ246 production ENTITIES projection regression tests passed.' "$RELEASE_DIR/sq246-regression-test.log"
+          grep -q 'ACCEPTED: SQ246 update-guard regression tests passed.' "$RELEASE_DIR/update-guard-test.log"
+          grep -q 'PASS: Node syntax verified' "$RELEASE_DIR/inline-script-syntax.log"
+          grep -q '"result": "PASS"' "$RELEASE_DIR/preservation-check.log"
+          STATUS_FILE="$RELEASE_DIR/android15/emulator-status.txt"
+          if ! grep -Eq '^V246_API35=PASS PID=[0-9]+ VERSION=246$' "$STATUS_FILE"; then
+            cat "$STATUS_FILE"
+            echo 'FAIL: Android 15 did not confirm V246 with a valid PID and installed version.'
+            exit 1
+          fi
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -Eq "versionCode='246'.*versionName='1\\.0\\.246'" "$RELEASE_DIR/v246-badging.txt"
+          echo 'ACCEPTED: V246 signed APK, ENTITIES point-projection checks, byte preservation and Android 15 update/launch gate passed.'
+
+      - name: Publish V246 GitHub release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.246
+          name: SurveyQuant v1.0.246 - Repeating Update Prompt Fix
+          body_path: ${{ runner.temp }}/sq246-release/README_V246_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            ${{ runner.temp }}/sq246-release/SurveyQuant_v1.0.246_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq246-release/README_V246_AR.md
+            ${{ runner.temp }}/sq246-release/SHA256SUMS.txt
