@@ -45,12 +45,12 @@ jobs:
           PACKAGE_DIR="$RUNNER_TEMP/sq245-package"
           rm -rf "$PACKAGE_DIR" && mkdir -p "$PACKAGE_DIR"
           unzip -q "$PACKAGE" -d "$PACKAGE_DIR"
-          required=(SQ245_PATCH_APK.py SQ245_REGRESSION_TEST.js SQ245_VALIDATE_HTML_SCRIPTS.py SQ245_VERIFY_APK_PRESERVATION.py README_V245_AR.md)
+          required=(SQ245_PATCH_APK.py SQ245_REGRESSION_TEST.js SQ245_VALIDATE_HTML_SCRIPTS.py SQ245_VERIFY_APK_PRESERVATION.py SQ245_ANDROID15_TEST.sh README_V245_AR.md)
           for file in "${required[@]}"; do
             test -s "$PACKAGE_DIR/$file" || { echo "ERROR: package member missing: $file"; unzip -Z1 "$PACKAGE"; exit 1; }
           done
           echo "SQ245_PACKAGE_DIR=$PACKAGE_DIR" >> "$GITHUB_ENV"
-          echo 'PASS: SQ245 ZIP CRC and all five required source files verified.'
+          echo 'PASS: SQ245 ZIP CRC and all six required source files verified.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
@@ -231,34 +231,9 @@ jobs:
           disable-linux-hw-accel: false
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
-          script: |
-            set -Eeuo pipefail
-            mkdir -p "$SQ245_ANDROID15_DIR"
-            adb wait-for-device
-            adb shell getprop sys.boot_completed | grep -q '^1$'
-            adb shell settings put global window_animation_scale 0
-            adb shell settings put global transition_animation_scale 0
-            adb shell settings put global animator_duration_scale 0
-            adb install "$SQ245_BASE_APK"
-            adb shell am force-stop com.surveyquant.app
-            adb install -r "$SQ245_FINAL_APK"
-            adb shell monkey -p com.surveyquant.app 1
-            for attempt in $(seq 1 30); do
-              if adb shell pidof com.surveyquant.app | tr -d '\r' | grep -Eq '[0-9]'; then break; fi
-              sleep 2
-            done
-            PID="$(adb shell pidof com.surveyquant.app | tr -d '\r' | head -n 1)"
-            test -n "$PID" || { adb logcat -d -v time > "$SQ245_ANDROID15_DIR/logcat-full.txt"; echo 'V245_API35=FAIL_LAUNCH' > "$SQ245_ANDROID15_DIR/emulator-status.txt"; exit 1; }
-            adb logcat -d -v time > "$SQ245_ANDROID15_DIR/logcat-full.txt"
-            adb logcat -d -v time -s AndroidRuntime:E > "$SQ245_ANDROID15_DIR/android-runtime-errors.txt"
-            if grep -E 'FATAL EXCEPTION|Process: com\.surveyquant\.app, PID:|Unable to start activity' "$SQ245_ANDROID15_DIR/android-runtime-errors.txt"; then
-              echo 'V245_API35=FAIL_RUNTIME_EXCEPTION' > "$SQ245_ANDROID15_DIR/emulator-status.txt"
-              exit 1
-            fi
-            adb shell dumpsys package com.surveyquant.app > "$SQ245_ANDROID15_DIR/package-dump.txt"
-            adb shell dumpsys activity activities > "$SQ245_ANDROID15_DIR/activities.txt"
-            grep -q 'com.surveyquant.app' "$SQ245_ANDROID15_DIR/activities.txt"
-            echo "V245_API35=PASS PID=$PID" | tee "$SQ245_ANDROID15_DIR/emulator-status.txt"
+          # A one-line invocation is deliberate: this action forwards its script
+          # through sh -c. Keep the actual logic in a packaged Bash script.
+          script: bash "$SQ245_PACKAGE_DIR/SQ245_ANDROID15_TEST.sh" "$SQ245_BASE_APK" "$SQ245_FINAL_APK" "$SQ245_ANDROID15_DIR"
 
       - name: Record Android 15 result
         if: always()
@@ -308,6 +283,7 @@ jobs:
             ${{ runner.temp }}/sq245-release/v244-badging.txt
             ${{ runner.temp }}/sq245-release/v245-badging.txt
             ${{ runner.temp }}/sq245-release/android15/**
+            ${{ runner.temp }}/sq245-package/SQ245_ANDROID15_TEST.sh
           if-no-files-found: warn
           retention-days: 30
 
@@ -321,7 +297,7 @@ jobs:
           grep -q 'ACCEPTED: SQ245 production ENTITIES projection regression tests passed.' "$RELEASE_DIR/sq245-regression-test.log"
           grep -q 'PASS: Node syntax verified' "$RELEASE_DIR/inline-script-syntax.log"
           grep -q '"result": "PASS"' "$RELEASE_DIR/preservation-check.log"
-          grep -qx 'V245_API35=PASS PID='"$(sed -n 's/^V245_API35=PASS PID=//p' "$RELEASE_DIR/android15/emulator-status.txt")" "$RELEASE_DIR/android15/emulator-status.txt"
+          grep -Eq '^V245_API35=PASS PID=[0-9]+$' "$RELEASE_DIR/android15/emulator-status.txt" || { cat "$RELEASE_DIR/android15/emulator-status.txt"; echo 'FAIL: Android 15 did not report a valid non-empty application PID.'; exit 1; }
           grep -q 'Verified using v1 scheme (JAR signing): true' "$RELEASE_DIR/apk-signature-verification.txt"
           grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
           grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
