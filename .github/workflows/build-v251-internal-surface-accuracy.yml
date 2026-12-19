@@ -158,6 +158,165 @@ jobs:
           grep -q 'PASS: Node syntax verified' "$RUNNER_TEMP/sq251-release/inline-script-syntax.log"
           echo 'PASS: SQ251 source-TIN, no-mixing, Civil label position, OK persistence and 31-block JS checks passed.'
 
+      - name: Install permission-aware Android 15 acceptance script
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > "$SQ251_PACKAGE_DIR/SQ251_ANDROID15_TEST.sh" <<'SQ251_ANDROID15_SCRIPT'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          
+          BASE_APK="${1:?base APK path is required}"
+          FINAL_APK="${2:?final APK path is required}"
+          OUT="${3:?output directory is required}"
+          PKG='com.surveyquant.app'
+          ACTIVITY="$PKG/.MainActivity"
+          mkdir -p "$OUT"
+          
+          for file in "$BASE_APK" "$FINAL_APK"; do
+            test -s "$file" || { echo "FAIL: APK is missing or empty: $file" >&2; exit 1; }
+          done
+          
+          adb wait-for-device
+          for _ in $(seq 1 60); do
+            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == '1' ]]; then
+              break
+            fi
+            sleep 2
+          done
+          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == '1' ]] || {
+            adb devices -l > "$OUT/adb-devices.txt" || true
+            echo 'FAIL: Android emulator did not finish booting.' >&2
+            exit 1
+          }
+          
+          package_version() {
+            adb shell dumpsys package "$PKG" 2>/dev/null | tr -d '\r' \
+              | sed -n 's/.*versionCode=\([0-9][0-9]*\).*/\1/p' | tail -n 1
+          }
+          
+          capture_failure() {
+            local label="$1"
+            adb shell dumpsys package "$PKG" > "$OUT/package-${label}.txt" 2>&1 || true
+            adb shell dumpsys activity activities > "$OUT/activities-${label}.txt" 2>&1 || true
+            adb shell dumpsys activity processes > "$OUT/processes-${label}.txt" 2>&1 || true
+            adb logcat -d -t 6000 > "$OUT/logcat-${label}.txt" 2>&1 || true
+            adb shell pidof "$PKG" > "$OUT/pid-${label}.txt" 2>&1 || true
+          }
+          
+          grant_and_verify_runtime_permissions() {
+            local version="$1"
+            local permission
+            local permissions=(
+              'android.permission.CAMERA'
+              'android.permission.POST_NOTIFICATIONS'
+            )
+          
+            for permission in "${permissions[@]}"; do
+              if ! adb shell pm grant "$PKG" "$permission" > "$OUT/grant-${version}-${permission##*.}.txt" 2>&1; then
+                cat "$OUT/grant-${version}-${permission##*.}.txt" >&2 || true
+                echo "FAIL: could not grant $permission on V${version}." >&2
+                return 1
+              fi
+            done
+          
+            adb shell dumpsys package "$PKG" > "$OUT/package-v${version}-permissions.txt"
+            for permission in "${permissions[@]}"; do
+              grep -Fq "$permission: granted=true" "$OUT/package-v${version}-permissions.txt" || {
+                echo "FAIL: runtime permission is not granted: $permission (V${version})." >&2
+                return 1
+              }
+            done
+            echo "PASS: CAMERA and POST_NOTIFICATIONS granted and verified for V${version}" \
+              > "$OUT/permissions-v${version}-status.txt"
+          }
+          
+          launch_and_verify() {
+            local version="$1"
+            local status_file="$2"
+            local installed pid activities top_line
+          
+            installed="$(package_version)"
+            [[ "$installed" == "$version" ]] || {
+              echo "FAIL: expected versionCode=$version before launch; installed=$installed" >&2
+              capture_failure "version-${version}-prelaunch"
+              return 1
+            }
+          
+            adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
+            adb shell am start -W -n "$ACTIVITY" | tee "$OUT/launch-v${version}.txt"
+            grep -Fq "$ACTIVITY" "$OUT/launch-v${version}.txt" || {
+              echo "FAIL: Android did not confirm launching $ACTIVITY for V${version}." >&2
+              capture_failure "launch-${version}"
+              return 1
+            }
+          
+            for _ in $(seq 1 45); do
+              installed="$(package_version)"
+              pid="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | xargs || true)"
+              activities="$(adb shell dumpsys activity activities 2>/dev/null | tr -d '\r' || true)"
+              top_line="$(printf '%s\n' "$activities" | grep -F 'topResumedActivity=' | tail -n 1 || true)"
+              if [[ "$installed" == "$version" && -n "$pid" && "$top_line" == *"$ACTIVITY"* ]]; then
+                adb shell dumpsys activity activities > "$OUT/activity-top-v${version}.txt"
+                printf 'SQ251_API35=PASS PID=%s VERSION=%s\n' "$pid" "$version" > "$status_file"
+                return 0
+              fi
+              sleep 2
+            done
+          
+            capture_failure "v${version}"
+            echo "FAIL: V${version} did not remain as the foreground activity with a live process. versionCode=$installed pid=${pid:-none} top=${top_line:-none}" >&2
+            return 1
+          }
+          
+          # Install and validate the exact V250 baseline before testing the in-place update.
+          adb install -r "$BASE_APK" | tee "$OUT/install-v250.txt"
+          grant_and_verify_runtime_permissions 250
+          launch_and_verify 250 "$OUT/baseline-v250-status.txt"
+          
+          # Update without uninstalling. Re-grant and verify permissions before launch so
+          # Android's runtime permission dialog cannot steal focus from the smoke test.
+          adb install -r "$FINAL_APK" | tee "$OUT/update-v251.txt"
+          [[ "$(package_version)" == '251' ]] || {
+            echo "FAIL: installed package is not versionCode 251 after update (found $(package_version))." >&2
+            capture_failure 'v251-update'
+            exit 1
+          }
+          grant_and_verify_runtime_permissions 251
+          adb logcat -c
+          launch_and_verify 251 "$OUT/emulator-status.txt"
+          
+          adb shell dumpsys package "$PKG" > "$OUT/package-v251.txt"
+          grep -Eq 'versionCode=251([[:space:]]|$)' "$OUT/package-v251.txt"
+          grep -Fq 'android.permission.CAMERA: granted=true' "$OUT/package-v251.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS: granted=true' "$OUT/package-v251.txt"
+          adb shell dumpsys activity activities > "$OUT/activity-top-v251.txt"
+          grep -Fq "topResumedActivity=" "$OUT/activity-top-v251.txt"
+          grep -Fq "$ACTIVITY" "$OUT/activity-top-v251.txt"
+          adb logcat -d -t 6000 > "$OUT/logcat-v251.txt"
+          if grep -q 'FATAL EXCEPTION' "$OUT/logcat-v251.txt"; then
+            echo 'FAIL: fatal Android exception detected after V251 launch.' >&2
+            exit 1
+          fi
+          
+          final_pid="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | xargs || true)"
+          final_activity="$(adb shell dumpsys activity activities 2>/dev/null | tr -d '\r' | grep -F 'topResumedActivity=' | tail -n 1 || true)"
+          [[ -n "$final_pid" && "$final_activity" == *"$ACTIVITY"* ]] || {
+            capture_failure 'v251-final-recheck'
+            echo 'FAIL: V251 process or foreground MainActivity was lost before the final acceptance marker.' >&2
+            exit 1
+          }
+          echo 'PASS: V250 installed, permissions verified, updated in place to V251, and V251 MainActivity remained foreground with a live PID on Android 15 API 35.' \
+            > "$OUT/test-result-v251.txt"
+          SQ251_ANDROID15_SCRIPT
+          chmod +x "$SQ251_PACKAGE_DIR/SQ251_ANDROID15_TEST.sh"
+          bash -n "$SQ251_PACKAGE_DIR/SQ251_ANDROID15_TEST.sh"
+          grep -Fq 'adb shell pm grant' "$SQ251_PACKAGE_DIR/SQ251_ANDROID15_TEST.sh"
+          grep -Fq 'versionCode=251' "$SQ251_PACKAGE_DIR/SQ251_ANDROID15_TEST.sh"
+          grep -Fq 'topResumedActivity=' "$SQ251_PACKAGE_DIR/SQ251_ANDROID15_TEST.sh"
+          grep -Fq 'test-result-v251.txt' "$SQ251_PACKAGE_DIR/SQ251_ANDROID15_TEST.sh"
+          echo 'PASS: permission-aware Android 15 script syntax and exact-version/foreground gates verified.'
+
       - name: Patch V250 with SQ251 Internal Surface corrections
         shell: bash
         run: |
@@ -295,6 +454,9 @@ jobs:
           grep -q 'PASS: V251 live Internal Surface Properties dialog' "$RELEASE_DIR/html-integration.log"
           grep -q 'PASS: Node syntax verified' "$RELEASE_DIR/inline-script-syntax.log"
           grep -q '"result": "PASS"' "$RELEASE_DIR/preservation-check.log"
+          grep -q '^PASS: CAMERA and POST_NOTIFICATIONS granted and verified for V250$' "$RELEASE_DIR/android15/permissions-v250-status.txt"
+          grep -q '^PASS: CAMERA and POST_NOTIFICATIONS granted and verified for V251$' "$RELEASE_DIR/android15/permissions-v251-status.txt"
+          grep -q '^SQ251_API35=PASS PID=[0-9][0-9]* VERSION=250$' "$RELEASE_DIR/android15/baseline-v250-status.txt"
           grep -Eq '^SQ251_API35=PASS PID=[0-9]+ VERSION=251$' "$RELEASE_DIR/android15/emulator-status.txt" || {
             cat "$RELEASE_DIR/android15/emulator-status.txt"
             echo 'FAIL: Android 15 did not report a live V251 application PID.'
@@ -305,7 +467,11 @@ jobs:
           grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
           grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
           grep -Eq "versionCode='251'.*versionName='1\\.0\\.251'" "$RELEASE_DIR/v251-badging.txt"
-          echo 'ACCEPTED: original TIN sampling, no-mixing coverage checks, independent label UI/OK/DXF, payload preservation, signer and Android 15 update/launch passed.'
+          grep -Eq 'versionCode=251([[:space:]]|$)' "$RELEASE_DIR/android15/package-v251.txt"
+          grep -Fq 'topResumedActivity=' "$RELEASE_DIR/android15/activity-top-v251.txt"
+          grep -Fq 'com.surveyquant.app/.MainActivity' "$RELEASE_DIR/android15/activity-top-v251.txt"
+          grep -q '^PASS: V250 installed, permissions verified, updated in place to V251, and V251 MainActivity remained foreground with a live PID on Android 15 API 35\.$' "$RELEASE_DIR/android15/test-result-v251.txt"
+          echo 'ACCEPTED: original TIN sampling, no-mixing coverage checks, independent label UI/OK/DXF, payload preservation, signer, V250-to-V251 update, runtime permissions, and foreground V251 MainActivity passed.'
 
       - name: Check whether V251 release already exists
         id: v251_release_check
