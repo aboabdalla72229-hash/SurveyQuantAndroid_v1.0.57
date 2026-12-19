@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "SurveyQuant_V249_PATCH_PACKAGE_FIXED.zip"
+      - "SurveyQuant_V249_PATCH_PACKAGE.zip"
       - ".github/workflows/build-v249-point-properties-and-elevation.yml"
 
 permissions:
@@ -39,11 +39,11 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V249_PATCH_PACKAGE_FIXED.zip"
-          test -f "$PACKAGE" || { echo 'ERROR: SurveyQuant_V249_PATCH_PACKAGE_FIXED.zip is missing from repository root.'; exit 1; }
+          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V249_PATCH_PACKAGE.zip"
+          test -f "$PACKAGE" || { echo 'ERROR: SurveyQuant_V249_PATCH_PACKAGE.zip is missing from repository root.'; exit 1; }
           PACKAGE_BYTES="$(stat -c '%s' "$PACKAGE")"
           if [ "$PACKAGE_BYTES" -lt 1000000 ]; then
-            echo "ERROR: SurveyQuant_V249_PATCH_PACKAGE_FIXED.zip is not the binary ZIP archive. Actual size: ${PACKAGE_BYTES} bytes; expected approximately 3.2 MB. Upload the downloaded ZIP file itself using GitHub Add file -> Upload files; do not create/edit a text file with the same name."
+            echo "ERROR: SurveyQuant_V249_PATCH_PACKAGE.zip is not the binary ZIP archive. Actual size: ${PACKAGE_BYTES} bytes; expected approximately 3.2 MB. Upload the downloaded ZIP file itself using GitHub Add file -> Upload files; do not create/edit a text file with the same name."
             od -An -tx1 -N16 "$PACKAGE" || true
             exit 1
           fi
