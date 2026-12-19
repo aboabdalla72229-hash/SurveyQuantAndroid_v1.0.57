@@ -141,6 +141,9 @@ jobs:
           cd "$SQ249_PACKAGE_DIR"
           python3 -m py_compile SQ249_PATCH_APK.py SQ249_VALIDATE_HTML_SCRIPTS.py SQ249_VERIFY_APK_PRESERVATION.py
           bash -n SQ249_ANDROID15_TEST.sh
+          grep -Fq 'pidof "$PKG" 2>/dev/null || true' SQ249_ANDROID15_TEST.sh || { echo 'ERROR: Android 15 PID probing must tolerate an absent process and continue to diagnostics.'; exit 1; }
+          grep -Fq 'logcat-${label}.txt' SQ249_ANDROID15_TEST.sh || { echo 'ERROR: Android 15 failure Logcat capture is missing.'; exit 1; }
+          grep -Fq 'activity-${label}.txt' SQ249_ANDROID15_TEST.sh || { echo 'ERROR: Android 15 Activity diagnostics are missing.'; exit 1; }
           for file in SQ249_INTERNAL_SURFACE.js SQ249_PROFILE_CORE.js SQ249_PROFILE_CORE_TEST.js SQ249_REGRESSION_TEST.js SQ249_HTML_INTEGRATION_TEST.js; do
             node --check "$file"
           done
@@ -302,7 +305,12 @@ jobs:
           grep -q 'PASS: SQ249 integrated Properties controls' "$RELEASE_DIR/html-integration.log"
           grep -q 'PASS: Node syntax verified' "$RELEASE_DIR/inline-script-syntax.log"
           grep -q '"result": "PASS"' "$RELEASE_DIR/preservation-check.log"
-          grep -Eq '^SQ249_API35=PASS PID=[0-9]+ VERSION=249$' "$RELEASE_DIR/android15/emulator-status.txt" || { cat "$RELEASE_DIR/android15/emulator-status.txt"; echo 'FAIL: Android 15 did not report a valid V249 application PID.'; exit 1; }
+          grep -Eq '^SQ249_API35=PASS PID=[0-9]+ VERSION=249$' "$RELEASE_DIR/android15/emulator-status.txt" || {
+            cat "$RELEASE_DIR/android15/emulator-status.txt"
+            echo 'FAIL: Android 15 did not report a live V249 process. Review the retained android15 Logcat, crash, Activity and process diagnostics in the uploaded artifact.'
+            find "$RELEASE_DIR/android15" -maxdepth 1 -type f -printf '%f (%s bytes)\n' | sort || true
+            exit 1
+          }
           grep -q 'Verified using v1 scheme (JAR signing): true' "$RELEASE_DIR/apk-signature-verification.txt"
           grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
           grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
