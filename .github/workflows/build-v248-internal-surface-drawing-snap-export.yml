@@ -296,8 +296,45 @@ jobs:
           grep -Eq "versionCode='248'.*versionName='1\\.0\\.248'" "$RELEASE_DIR/v248-badging.txt"
           echo 'ACCEPTED: V248 drawing commands, SNAP, exports, preserved APK payloads, release signer and Android 15 update/launch gates passed.'
 
-      - name: Publish V248 GitHub release
+      - name: Check whether V248 release is already published
+        id: v248_release_check
         if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE_JSON="$RUNNER_TEMP/v248-existing-release.json"
+          HTTP_CODE="$(curl --silent --show-error --output "$RELEASE_JSON" --write-out '%{http_code}' \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v1.0.248")"
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            test "$(jq -r '.tag_name // empty' "$RELEASE_JSON")" = 'v1.0.248'
+            for asset in \
+              'SurveyQuant_v1.0.248_FREE_ANDROID.apk' \
+              'README_V248_AR.md' \
+              'SHA256SUMS.txt'; do
+              if ! jq -e --arg name "$asset" 'any(.assets[]?; .name == $name)' "$RELEASE_JSON" >/dev/null; then
+                echo "ERROR: immutable V248 release exists but is missing asset: $asset" >&2
+                echo 'GitHub does not allow replacing assets on this immutable release. Do not attempt an overwrite.' >&2
+                exit 1
+              fi
+            done
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+            echo 'PASS: all required assets are already present in the immutable V248 release; publication will be skipped.'
+          elif [[ "$HTTP_CODE" == "404" ]]; then
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+            echo 'PASS: V248 release does not exist yet; it can be created safely.'
+          else
+            echo "ERROR: unable to check V248 release state (GitHub API HTTP $HTTP_CODE)." >&2
+            cat "$RELEASE_JSON" >&2
+            exit 1
+          fi
+
+      - name: Publish V248 GitHub release
+        if: success() && steps.v248_release_check.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.248
@@ -307,7 +344,7 @@ jobs:
           prerelease: false
           make_latest: true
           fail_on_unmatched_files: true
-          overwrite_files: true
+          overwrite_files: false
           files: |
             ${{ runner.temp }}/sq248-release/SurveyQuant_v1.0.248_FREE_ANDROID.apk
             ${{ runner.temp }}/sq248-release/README_V248_AR.md
