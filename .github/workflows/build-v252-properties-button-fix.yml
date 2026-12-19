@@ -1,0 +1,380 @@
+name: Build SurveyQuant v1.0.252 - Properties Buttons and ID Isolation Fix
+run-name: SurveyQuant V252 Real OK / Cancel Click Handling and Properties ID Isolation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SurveyQuant_V252_PROPERTIES_BUTTON_FIX_PACKAGE.zip"
+      - ".github/workflows/build-v252-properties-button-fix.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v252-properties-button-fix-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-release-v252:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+      V251_RUN_ID: "50518809156"
+      V251_ARTIFACT_NAME: "SurveyQuant-v1.0.251-INTERNAL-SURFACE-ACCURACY-CIVIL-LABELS"
+      V251_APK_SHA256: "df39c73fdc9b9b5118b99529685ac8dfc95e3d5b92f2e6b8c2e14182a5cf8ad7"
+      RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate and extract V252 patch package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V252_PROPERTIES_BUTTON_FIX_PACKAGE.zip"
+          test -s "$PACKAGE" || { echo 'ERROR: V252 patch package is missing from repository root.'; exit 1; }
+          PACKAGE_BYTES="$(stat -c '%s' "$PACKAGE")"
+          test "$PACKAGE_BYTES" -gt 1000000 || { echo "ERROR: V252 patch package is unexpectedly small: $PACKAGE_BYTES bytes."; exit 1; }
+          PACKAGE_SHA256="$(sha256sum "$PACKAGE" | awk '{print $1}')"
+          EXPECTED_PACKAGE_SHA256="1dad35751b99e11e2eac6c58388b403d1db5625a2cf00029be5bd78f62177304"
+          test "$PACKAGE_SHA256" = "$EXPECTED_PACKAGE_SHA256" || {
+            echo "ERROR: V252 package SHA-256 mismatch. Actual: $PACKAGE_SHA256; expected: $EXPECTED_PACKAGE_SHA256."
+            exit 1
+          }
+          ZIP_MAGIC="$(od -An -tx1 -N4 "$PACKAGE" | tr -d '[:space:]')"
+          test "$ZIP_MAGIC" = '504b0304' || { echo "ERROR: invalid V252 ZIP signature: $ZIP_MAGIC"; exit 1; }
+          unzip -tq "$PACKAGE"
+          PACKAGE_DIR="$RUNNER_TEMP/sq252-package"
+          rm -rf "$PACKAGE_DIR" && mkdir -p "$PACKAGE_DIR"
+          unzip -q "$PACKAGE" -d "$PACKAGE_DIR"
+          required=(
+            index.html
+            SQ252_INTERNAL_SURFACE.js
+            SQ252_INTERNAL_SURFACE_TEST.js
+            SQ252_HTML_INTEGRATION_TEST.js
+            SQ252_DOM_CLICK_TEST.js
+            SQ252_PATCH_APK.py
+            SQ252_VALIDATE_HTML_SCRIPTS.py
+            SQ252_ANDROID15_TEST.sh
+            SQ252_VERIFY_APK_PRESERVATION.py
+            README_V252_AR.md
+          )
+          for file in "${required[@]}"; do
+            test -s "$PACKAGE_DIR/$file" || { echo "ERROR: required V252 package member missing: $file"; unzip -Z1 "$PACKAGE"; exit 1; }
+          done
+          grep -Fq 'SQ252_INTERNAL_SURFACE_PROPERTIES_ID_ISOLATION' "$PACKAGE_DIR/index.html"
+          grep -Fq 'const CURRENT_VERSION_CODE = 1000252;' "$PACKAGE_DIR/index.html"
+          grep -Fq 'id="sq252-is-properties-ok"' "$PACKAGE_DIR/index.html"
+          grep -Fq 'id="sq252-is-properties-cancel"' "$PACKAGE_DIR/index.html"
+          echo "SQ252_PACKAGE_DIR=$PACKAGE_DIR" >> "$GITHUB_ENV"
+          echo 'PASS: V252 ZIP CRC, package members, unique-control marker and web version guard verified.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/35.0.0"
+          } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download exact accepted V251 APK baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.251-INTERNAL-SURFACE-ACCURACY-CIVIL-LABELS
+          repository: ${{ github.repository }}
+          run-id: "50518809156"
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq252-v251-base
+
+      - name: Verify exact V251 APK identity and release signer
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/sq252-build" "$RUNNER_TEMP/sq252-release"
+          BASE="$(find "$RUNNER_TEMP/sq252-v251-base" -type f -name 'SurveyQuant_v1.0.251_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE" || { find "$RUNNER_TEMP/sq252-v251-base" -maxdepth 3 -type f -printf '%P (%s bytes)\n'; exit 1; }
+          echo "$V251_APK_SHA256  $BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/sq252-build/v251-badging.txt"
+          grep -Eq "versionCode='251'.*versionName='1\\.0\\.251'" "$RUNNER_TEMP/sq252-build/v251-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq252-build/v251-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq252-build/v251-badging.txt"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE" > "$RUNNER_TEMP/sq252-build/v251-signature-verification.txt" 2>&1
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$BASE_CERT" = "$RELEASE_CERT_SHA256" || { echo "Unexpected V251 signer: $BASE_CERT"; exit 1; }
+          cp "$BASE" "$RUNNER_TEMP/sq252-build/SurveyQuant_v1.0.251_BASE.apk"
+          echo "BASE_CERT=$BASE_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: exact V251 APK hash, package ID, minSdk and established release signer verified.'
+
+      - name: Run V252 engine, real-ID and OK-Cancel integration checks
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SQ252_PACKAGE_DIR"
+          python3 -m py_compile SQ252_PATCH_APK.py SQ252_VERIFY_APK_PRESERVATION.py SQ252_VALIDATE_HTML_SCRIPTS.py
+          bash -n SQ252_ANDROID15_TEST.sh
+          node --check SQ252_INTERNAL_SURFACE.js
+          node --check SQ252_INTERNAL_SURFACE_TEST.js
+          node --check SQ252_HTML_INTEGRATION_TEST.js
+          node --check SQ252_DOM_CLICK_TEST.js
+          node SQ252_INTERNAL_SURFACE_TEST.js | tee "$RUNNER_TEMP/sq252-release/surface-regression.log"
+          grep -q 'PASS: Internal Surface samples original TIN elevations' "$RUNNER_TEMP/sq252-release/surface-regression.log"
+          node SQ252_HTML_INTEGRATION_TEST.js "$SQ252_PACKAGE_DIR/index.html" | tee "$RUNNER_TEMP/sq252-release/html-integration.log"
+          node SQ252_DOM_CLICK_TEST.js "$SQ252_PACKAGE_DIR/SQ252_INTERNAL_SURFACE.js" | tee "$RUNNER_TEMP/sq252-release/dom-click-regression.log"
+          grep -q 'PASS: production delegated handler routes real Cancel, OK, Close and backdrop click events.' "$RUNNER_TEMP/sq252-release/dom-click-regression.log"
+          grep -q 'PASS: V252 Internal Surface dialog has globally unique, isolated control IDs.' "$RUNNER_TEMP/sq252-release/html-integration.log"
+          grep -q 'PASS: modal-scoped delegated click handles OK, Cancel, Close and preset actions.' "$RUNNER_TEMP/sq252-release/html-integration.log"
+          python3 SQ252_VALIDATE_HTML_SCRIPTS.py "$SQ252_PACKAGE_DIR/index.html" | tee "$RUNNER_TEMP/sq252-release/inline-script-syntax.log"
+          grep -q 'PASS: Node syntax verified' "$RUNNER_TEMP/sq252-release/inline-script-syntax.log"
+          echo 'PASS: V252 TIN, unique dialog IDs, OK/Cancel dispatch, style application order and 31 inline JS blocks verified.'
+
+      - name: Patch V251 with V252 Properties button isolation
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$SQ252_PACKAGE_DIR/SQ252_PATCH_APK.py" \
+            --base-apk "$RUNNER_TEMP/sq252-build/SurveyQuant_v1.0.251_BASE.apk" \
+            --index-html "$SQ252_PACKAGE_DIR/index.html" \
+            --output-apk "$RUNNER_TEMP/sq252-build/SurveyQuant_v1.0.252_UNSIGNED.apk" \
+            --report "$RUNNER_TEMP/sq252-release/SQ252_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq252-release/patch-report.log"
+          unzip -tq "$RUNNER_TEMP/sq252-build/SurveyQuant_v1.0.252_UNSIGNED.apk"
+          python3 "$SQ252_PACKAGE_DIR/SQ252_VERIFY_APK_PRESERVATION.py" \
+            "$RUNNER_TEMP/sq252-build/SurveyQuant_v1.0.251_BASE.apk" \
+            "$RUNNER_TEMP/sq252-build/SurveyQuant_v1.0.252_UNSIGNED.apk" | tee "$RUNNER_TEMP/sq252-release/preservation-check.log"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq252-release/preservation-check.log"
+          echo 'PASS: only AndroidManifest.xml and assets/index.html changed; all 666 unrelated APK entries preserved.'
+
+      - name: Align, sign and verify V252 with the established release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$RUNNER_TEMP/sq252-build/SurveyQuant_v1.0.252_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq252-release/SurveyQuant_v1.0.252_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$RUNNER_TEMP/sq252-build/SurveyQuant_v1.0.252_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --v4-signing-enabled false --out "$FINAL" "$ALIGNED"
+          test ! -s "$FINAL.idsig" || { echo 'FAIL: unexpected v4 .idsig file.'; exit 1; }
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RUNNER_TEMP/sq252-release/apk-signature-verification.txt" 2>&1
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RUNNER_TEMP/sq252-release/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/sq252-release/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/sq252-release/apk-signature-verification.txt"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$NEW_CERT" = "$BASE_CERT" || { echo "FAIL: V252 signer differs from V251: $NEW_CERT"; exit 1; }
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq252-release/v252-badging.txt"
+          grep -Eq "versionCode='252'.*versionName='1\\.0\\.252'" "$RUNNER_TEMP/sq252-release/v252-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq252-release/v252-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq252-release/v252-badging.txt"
+          unzip -tq "$FINAL"
+          cp "$SQ252_PACKAGE_DIR/README_V252_AR.md" "$RUNNER_TEMP/sq252-release/README_V252_AR.md"
+          cp "$SQ252_PACKAGE_DIR/SQ252_INTERNAL_SURFACE.js" "$RUNNER_TEMP/sq252-release/SQ252_INTERNAL_SURFACE.js"
+          cp "$SQ252_PACKAGE_DIR/SQ252_HTML_INTEGRATION_TEST.js" "$RUNNER_TEMP/sq252-release/SQ252_HTML_INTEGRATION_TEST.js"
+          (cd "$RUNNER_TEMP/sq252-release" && sha256sum SurveyQuant_v1.0.252_FREE_ANDROID.apk > SHA256SUMS.txt)
+          rm -f "$ALIGNED" "$STORE"
+          echo "NEW_CERT=$NEW_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: V252 aligned, signed, signature-matched, version-checked and archive-verified.'
+
+      - name: Confirm KVM availability
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/kvm || { echo 'ERROR: /dev/kvm is unavailable.'; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo chmod 0666 /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+          echo 'PASS: KVM read/write access confirmed.'
+
+      - name: Install V251 and update to V252 on Android 15 API 35
+        id: android15
+        uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
+        env:
+          SQ252_BASE_APK: ${{ runner.temp }}/sq252-build/SurveyQuant_v1.0.251_BASE.apk
+          SQ252_FINAL_APK: ${{ runner.temp }}/sq252-release/SurveyQuant_v1.0.252_FREE_ANDROID.apk
+          SQ252_ANDROID15_DIR: ${{ runner.temp }}/sq252-release/android15
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          script: bash "$SQ252_PACKAGE_DIR/SQ252_ANDROID15_TEST.sh" "$SQ252_BASE_APK" "$SQ252_FINAL_APK" "$SQ252_ANDROID15_DIR"
+
+      - name: Record Android 15 result
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/sq252-release/android15"
+          if [ ! -s "$RUNNER_TEMP/sq252-release/android15/emulator-status.txt" ]; then
+            if [ "${{ steps.android15.outcome }}" = 'failure' ]; then
+              echo 'SQ252_API35=FAIL_INSTALL_UPDATE_OR_LAUNCH' > "$RUNNER_TEMP/sq252-release/android15/emulator-status.txt"
+            else
+              echo 'SQ252_API35=NOT_RUN' > "$RUNNER_TEMP/sq252-release/android15/emulator-status.txt"
+            fi
+          fi
+
+      - name: Upload V252 APK and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.252-PROPERTIES-OK-CANCEL-ID-FIX
+          path: |
+            ${{ runner.temp }}/sq252-release/SurveyQuant_v1.0.252_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq252-release/README_V252_AR.md
+            ${{ runner.temp }}/sq252-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq252-release/SQ252_PATCH_REPORT.json
+            ${{ runner.temp }}/sq252-release/patch-report.log
+            ${{ runner.temp }}/sq252-release/surface-regression.log
+            ${{ runner.temp }}/sq252-release/html-integration.log
+            ${{ runner.temp }}/sq252-release/dom-click-regression.log
+            ${{ runner.temp }}/sq252-release/inline-script-syntax.log
+            ${{ runner.temp }}/sq252-release/preservation-check.log
+            ${{ runner.temp }}/sq252-release/apk-signature-verification.txt
+            ${{ runner.temp }}/sq252-release/v251-badging.txt
+            ${{ runner.temp }}/sq252-release/v252-badging.txt
+            ${{ runner.temp }}/sq252-release/android15/**
+            ${{ runner.temp }}/sq252-release/SQ252_INTERNAL_SURFACE.js
+            ${{ runner.temp }}/sq252-release/SQ252_HTML_INTEGRATION_TEST.js
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Final V252 acceptance gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE_DIR="$RUNNER_TEMP/sq252-release"
+          test -s "$RELEASE_DIR/SurveyQuant_v1.0.252_FREE_ANDROID.apk"
+          test -s "$RELEASE_DIR/SHA256SUMS.txt"
+          grep -q 'PASS: Internal Surface samples original TIN elevations' "$RELEASE_DIR/surface-regression.log"
+          grep -q 'PASS: V252 Internal Surface dialog has globally unique, isolated control IDs.' "$RELEASE_DIR/html-integration.log"
+          grep -q 'PASS: modal-scoped delegated click handles OK, Cancel, Close and preset actions.' "$RELEASE_DIR/html-integration.log"
+          grep -q 'PASS: Node syntax verified' "$RELEASE_DIR/inline-script-syntax.log"
+          grep -q '"result": "PASS"' "$RELEASE_DIR/preservation-check.log"
+          grep -q '^PASS: CAMERA and POST_NOTIFICATIONS granted and verified for V251$' "$RELEASE_DIR/android15/permissions-v251-status.txt"
+          grep -q '^PASS: CAMERA and POST_NOTIFICATIONS granted and verified for V252$' "$RELEASE_DIR/android15/permissions-v252-status.txt"
+          grep -Eq '^SQ252_API35=PASS PID=[0-9]+ VERSION=251$' "$RELEASE_DIR/android15/baseline-v251-status.txt"
+          grep -Eq '^SQ252_API35=PASS PID=[0-9]+ VERSION=252$' "$RELEASE_DIR/android15/emulator-status.txt" || {
+            cat "$RELEASE_DIR/android15/emulator-status.txt"
+            echo 'FAIL: Android 15 did not report a live V252 application PID.'
+            find "$RELEASE_DIR/android15" -maxdepth 1 -type f -printf '%f (%s bytes)\n' | sort || true
+            exit 1
+          }
+          grep -Eq 'versionCode=252([[:space:]]|$)' "$RELEASE_DIR/android15/package-v252.txt"
+          grep -Fq 'android.permission.CAMERA: granted=true' "$RELEASE_DIR/android15/package-v252.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS: granted=true' "$RELEASE_DIR/android15/package-v252.txt"
+          grep -Fq 'topResumedActivity=' "$RELEASE_DIR/android15/activity-top-v252.txt"
+          grep -Fq 'com.surveyquant.app/.MainActivity' "$RELEASE_DIR/android15/activity-top-v252.txt"
+          grep -Fq 'PASS: V251 installed, permissions verified, updated in place to V252, and V252 MainActivity remained foreground with a live PID on Android 15 API 35.' "$RELEASE_DIR/android15/test-result-v252.txt"
+          if grep -q 'FATAL EXCEPTION' "$RELEASE_DIR/android15/logcat-v252.txt"; then echo 'FAIL: Android 15 reported a fatal exception.'; exit 1; fi
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -Eq "versionCode='252'.*versionName='1\\.0\\.252'" "$RELEASE_DIR/v252-badging.txt"
+          echo 'ACCEPTED: duplicate IDs eliminated, actual OK/Cancel event routing covered, V251-to-V252 update, payload preservation, release signature and Android 15 foreground launch all passed.'
+
+      - name: Check whether V252 release already exists
+        id: v252_release_check
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE_JSON="$RUNNER_TEMP/v252-existing-release.json"
+          HTTP_CODE="$(curl --silent --show-error --output "$RELEASE_JSON" --write-out '%{http_code}' \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v1.0.252")"
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            test "$(jq -r '.tag_name // empty' "$RELEASE_JSON")" = 'v1.0.252'
+            for asset in 'SurveyQuant_v1.0.252_FREE_ANDROID.apk' 'README_V252_AR.md' 'SHA256SUMS.txt'; do
+              jq -e --arg name "$asset" 'any(.assets[]?; .name == $name)' "$RELEASE_JSON" >/dev/null || {
+                echo "ERROR: immutable V252 release exists but is missing asset: $asset" >&2
+                exit 1
+              }
+            done
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+            echo 'PASS: all V252 release assets already exist; publication skipped.'
+          elif [[ "$HTTP_CODE" == "404" ]]; then
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+            echo 'PASS: V252 release does not exist; safe to create.'
+          else
+            echo "ERROR: unable to check V252 release state (GitHub API HTTP $HTTP_CODE)." >&2
+            cat "$RELEASE_JSON" >&2
+            exit 1
+          fi
+
+      - name: Publish V252 GitHub release
+        if: success() && steps.v252_release_check.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.252
+          name: SurveyQuant v1.0.252 - Properties OK Cancel and Label ID Fix
+          body_path: ${{ runner.temp }}/sq252-release/README_V252_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            ${{ runner.temp }}/sq252-release/SurveyQuant_v1.0.252_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq252-release/README_V252_AR.md
+            ${{ runner.temp }}/sq252-release/SHA256SUMS.txt
