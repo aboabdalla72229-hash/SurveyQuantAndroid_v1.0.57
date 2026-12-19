@@ -1,0 +1,364 @@
+name: Build SurveyQuant v1.0.250 - Point Label Style Positions and Properties
+run-name: SurveyQuant V250 Civil Point Label Style / Independent ID and Elevation / Properties Persistence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SurveyQuant_V250_POINT_LABEL_STYLE_PATCH_PACKAGE.zip"
+      - ".github/workflows/build-v250-point-label-style.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v250-point-label-style-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-release-v250:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+      V249_RUN_ID: "50508259968"
+      V249_ARTIFACT_NAME: "SurveyQuant-v1.0.249-POINT-PROPERTIES-ELEVATION-SNAP"
+      V249_APK_SHA256: "8b77f94dc986cec8eddba1057c0e217dc394e8747f8a57efa86cef919a5da11c"
+      RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate and extract V250 patch package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V250_POINT_LABEL_STYLE_PATCH_PACKAGE.zip"
+          test -f "$PACKAGE" || { echo 'ERROR: V250 patch package is missing from repository root.'; exit 1; }
+          PACKAGE_BYTES="$(stat -c '%s' "$PACKAGE")"
+          test "$PACKAGE_BYTES" -gt 1000000 || { echo "ERROR: V250 package is not a binary ZIP. Actual size: $PACKAGE_BYTES bytes."; exit 1; }
+          PACKAGE_SHA256="$(sha256sum "$PACKAGE" | awk '{print $1}')"
+          EXPECTED_PACKAGE_SHA256="3993fdcfdbc61657281dffa943f3700d01dec5114c45a41b57530fffcb3620a1"
+          test "$PACKAGE_SHA256" = "$EXPECTED_PACKAGE_SHA256" || {
+            echo "ERROR: V250 package SHA-256 mismatch. Actual: $PACKAGE_SHA256; expected: $EXPECTED_PACKAGE_SHA256."
+            exit 1
+          }
+          ZIP_MAGIC="$(od -An -tx1 -N4 "$PACKAGE" | tr -d ' \n')"
+          test "$ZIP_MAGIC" = '504b0304' || { echo "ERROR: invalid ZIP signature: $ZIP_MAGIC"; exit 1; }
+          unzip -tq "$PACKAGE"
+          PACKAGE_DIR="$RUNNER_TEMP/sq250-package"
+          rm -rf "$PACKAGE_DIR" && mkdir -p "$PACKAGE_DIR"
+          unzip -q "$PACKAGE" -d "$PACKAGE_DIR"
+          required=(
+            index.html
+            SQ250_POINT_STYLE_RUNTIME.js
+            SQ250_POINT_STYLE_TEST.js
+            SQ250_HTML_INTEGRATION_TEST.js
+            SQ250_PATCH_APK.py
+            SQ250_VERIFY_APK_PRESERVATION.py
+            SQ250_VALIDATE_HTML_SCRIPTS.py
+            SQ250_ANDROID15_TEST.sh
+            README_V250_AR.md
+          )
+          for file in "${required[@]}"; do
+            test -s "$PACKAGE_DIR/$file" || { echo "ERROR: required V250 package member missing: $file"; unzip -Z1 "$PACKAGE"; exit 1; }
+          done
+          echo "SQ250_PACKAGE_DIR=$PACKAGE_DIR" >> "$GITHUB_ENV"
+          echo 'PASS: V250 ZIP CRC and all nine required package files verified.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/35.0.0"
+          } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download exact accepted V249 APK baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.249-POINT-PROPERTIES-ELEVATION-SNAP
+          repository: ${{ github.repository }}
+          run-id: "50508259968"
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq250-v249-base
+
+      - name: Verify exact V249 baseline identity and signer
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/sq250-build" "$RUNNER_TEMP/sq250-release"
+          BASE="$(find "$RUNNER_TEMP/sq250-v249-base" -type f -name 'SurveyQuant_v1.0.249_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE" || { find "$RUNNER_TEMP/sq250-v249-base" -maxdepth 3 -type f -printf '%P (%s bytes)\n'; exit 1; }
+          echo "$V249_APK_SHA256  $BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/sq250-build/v249-badging.txt"
+          grep -Eq "versionCode='249'.*versionName='1\\.0\\.249'" "$RUNNER_TEMP/sq250-build/v249-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq250-build/v249-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq250-build/v249-badging.txt"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE" > "$RUNNER_TEMP/sq250-build/v249-signature-verification.txt" 2>&1
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$BASE_CERT" = "$RELEASE_CERT_SHA256" || { echo "Unexpected V249 signer: $BASE_CERT"; exit 1; }
+          cp "$BASE" "$RUNNER_TEMP/sq250-build/SurveyQuant_v1.0.249_BASE.apk"
+          cp "$RUNNER_TEMP/sq250-build/v249-badging.txt" "$RUNNER_TEMP/sq250-release/v249-badging.txt"
+          echo "BASE_CERT=$BASE_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: V249 SHA-256, package ID, minSdk and established release signer verified.'
+
+      - name: Run Point Style, Properties, label layout and integration tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SQ250_PACKAGE_DIR"
+          python3 -m py_compile SQ250_PATCH_APK.py SQ250_VERIFY_APK_PRESERVATION.py SQ250_VALIDATE_HTML_SCRIPTS.py
+          bash -n SQ250_ANDROID15_TEST.sh
+          node --check SQ250_POINT_STYLE_RUNTIME.js
+          node --check SQ250_POINT_STYLE_TEST.js
+          node --check SQ250_HTML_INTEGRATION_TEST.js
+          node SQ250_POINT_STYLE_TEST.js | tee "$RUNNER_TEMP/sq250-release/point-style-regression.log"
+          grep -q 'PASS: SQ250 independent label anchors' "$RUNNER_TEMP/sq250-release/point-style-regression.log"
+          node SQ250_HTML_INTEGRATION_TEST.js "$SQ250_PACKAGE_DIR/index.html" | tee "$RUNNER_TEMP/sq250-release/html-integration.log"
+          grep -q 'PASS: V250 live Properties UI' "$RUNNER_TEMP/sq250-release/html-integration.log"
+          python3 SQ250_VALIDATE_HTML_SCRIPTS.py "$SQ250_PACKAGE_DIR/index.html" | tee "$RUNNER_TEMP/sq250-release/inline-script-syntax.log"
+          grep -q 'PASS: Node syntax verified' "$RUNNER_TEMP/sq250-release/inline-script-syntax.log"
+          echo 'PASS: point number/elevation positioning, independent style settings, storage and export logic tests passed.'
+
+      - name: Patch V249 with V250 Point Label Style while preserving payloads
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$SQ250_PACKAGE_DIR/SQ250_PATCH_APK.py" \
+            --base-apk "$RUNNER_TEMP/sq250-build/SurveyQuant_v1.0.249_BASE.apk" \
+            --index-html "$SQ250_PACKAGE_DIR/index.html" \
+            --output-apk "$RUNNER_TEMP/sq250-build/SurveyQuant_v1.0.250_UNSIGNED.apk" \
+            --report "$RUNNER_TEMP/sq250-release/SQ250_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq250-release/patch-report.log"
+          unzip -tq "$RUNNER_TEMP/sq250-build/SurveyQuant_v1.0.250_UNSIGNED.apk"
+          python3 "$SQ250_PACKAGE_DIR/SQ250_VERIFY_APK_PRESERVATION.py" \
+            "$RUNNER_TEMP/sq250-build/SurveyQuant_v1.0.249_BASE.apk" \
+            "$RUNNER_TEMP/sq250-build/SurveyQuant_v1.0.250_UNSIGNED.apk" | tee "$RUNNER_TEMP/sq250-release/preservation-check.log"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq250-release/preservation-check.log"
+          grep -q '"versionCode": 250' "$RUNNER_TEMP/sq250-release/preservation-check.log"
+          echo 'PASS: only AndroidManifest.xml and assets/index.html were changed; other APK payloads preserved.'
+
+      - name: Align, sign and verify V250 with established release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$RUNNER_TEMP/sq250-build/SurveyQuant_v1.0.250_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq250-release/SurveyQuant_v1.0.250_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$RUNNER_TEMP/sq250-build/SurveyQuant_v1.0.250_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --v4-signing-enabled false --out "$FINAL" "$ALIGNED"
+          test ! -s "$FINAL.idsig" || { echo 'FAIL: unexpected v4 .idsig file.'; exit 1; }
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RUNNER_TEMP/sq250-release/apk-signature-verification.txt" 2>&1
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RUNNER_TEMP/sq250-release/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/sq250-release/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/sq250-release/apk-signature-verification.txt"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$NEW_CERT" = "$BASE_CERT" || { echo "FAIL: V250 signer differs from V249: $NEW_CERT"; exit 1; }
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq250-release/v250-badging.txt"
+          grep -Eq "versionCode='250'.*versionName='1\\.0\\.250'" "$RUNNER_TEMP/sq250-release/v250-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq250-release/v250-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq250-release/v250-badging.txt"
+          unzip -tq "$FINAL"
+          cp "$SQ250_PACKAGE_DIR/README_V250_AR.md" "$RUNNER_TEMP/sq250-release/README_V250_AR.md"
+          cp "$SQ250_PACKAGE_DIR/SQ250_POINT_STYLE_RUNTIME.js" "$RUNNER_TEMP/sq250-release/SQ250_POINT_STYLE_RUNTIME.js"
+          cp "$SQ250_PACKAGE_DIR/SQ250_POINT_STYLE_TEST.js" "$RUNNER_TEMP/sq250-release/SQ250_POINT_STYLE_TEST.js"
+          (cd "$RUNNER_TEMP/sq250-release" && sha256sum SurveyQuant_v1.0.250_FREE_ANDROID.apk > SHA256SUMS.txt)
+          rm -f "$ALIGNED" "$STORE"
+          echo "NEW_CERT=$NEW_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: V250 aligned, signed, signature-matched and archive-verified.'
+
+      - name: Confirm KVM availability
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -c /dev/kvm || { echo 'ERROR: /dev/kvm is unavailable.'; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo chmod 0666 /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+          echo 'PASS: KVM read/write access confirmed.'
+
+      - name: Install V249 and update to V250 on Android 15 API 35
+        id: android15
+        uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
+        env:
+          SQ250_BASE_APK: ${{ runner.temp }}/sq250-build/SurveyQuant_v1.0.249_BASE.apk
+          SQ250_FINAL_APK: ${{ runner.temp }}/sq250-release/SurveyQuant_v1.0.250_FREE_ANDROID.apk
+          SQ250_ANDROID15_DIR: ${{ runner.temp }}/sq250-release/android15
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          script: bash "$SQ250_PACKAGE_DIR/SQ250_ANDROID15_TEST.sh" "$SQ250_BASE_APK" "$SQ250_FINAL_APK" "$SQ250_ANDROID15_DIR"
+
+      - name: Record Android 15 result
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/sq250-release/android15"
+          if [ ! -s "$RUNNER_TEMP/sq250-release/android15/emulator-status.txt" ]; then
+            if [ "${{ steps.android15.outcome }}" = 'failure' ]; then
+              echo 'SQ250_API35=FAIL_INSTALL_UPDATE_OR_LAUNCH' > "$RUNNER_TEMP/sq250-release/android15/emulator-status.txt"
+            else
+              echo 'SQ250_API35=NOT_RUN' > "$RUNNER_TEMP/sq250-release/android15/emulator-status.txt"
+            fi
+          fi
+
+      - name: Upload V250 APK and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.250-POINT-LABEL-STYLE-PROPERTIES
+          path: |
+            ${{ runner.temp }}/sq250-release/SurveyQuant_v1.0.250_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq250-release/README_V250_AR.md
+            ${{ runner.temp }}/sq250-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq250-release/SQ250_PATCH_REPORT.json
+            ${{ runner.temp }}/sq250-release/patch-report.log
+            ${{ runner.temp }}/sq250-release/point-style-regression.log
+            ${{ runner.temp }}/sq250-release/html-integration.log
+            ${{ runner.temp }}/sq250-release/inline-script-syntax.log
+            ${{ runner.temp }}/sq250-release/preservation-check.log
+            ${{ runner.temp }}/sq250-release/apk-signature-verification.txt
+            ${{ runner.temp }}/sq250-release/v249-badging.txt
+            ${{ runner.temp }}/sq250-release/v250-badging.txt
+            ${{ runner.temp }}/sq250-release/android15/**
+            ${{ runner.temp }}/sq250-release/SQ250_POINT_STYLE_RUNTIME.js
+            ${{ runner.temp }}/sq250-release/SQ250_POINT_STYLE_TEST.js
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Final V250 acceptance gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE_DIR="$RUNNER_TEMP/sq250-release"
+          test -s "$RELEASE_DIR/SurveyQuant_v1.0.250_FREE_ANDROID.apk"
+          test -s "$RELEASE_DIR/SHA256SUMS.txt"
+          grep -q 'PASS: SQ250 independent label anchors' "$RELEASE_DIR/point-style-regression.log"
+          grep -q 'PASS: V250 live Properties UI' "$RELEASE_DIR/html-integration.log"
+          grep -q 'PASS: Node syntax verified' "$RELEASE_DIR/inline-script-syntax.log"
+          grep -q '"result": "PASS"' "$RELEASE_DIR/preservation-check.log"
+          grep -q '^PASS: requested Android runtime permissions prepared for v249$' "$RELEASE_DIR/android15/permissions-v249-status.txt"
+          grep -q '^PASS: requested Android runtime permissions prepared for v250$' "$RELEASE_DIR/android15/permissions-v250-status.txt"
+          grep -Eq '^SQ250_API35=PASS PID=[0-9]+ VERSION=250$' "$RELEASE_DIR/android15/emulator-status.txt" || {
+            cat "$RELEASE_DIR/android15/emulator-status.txt"
+            echo 'FAIL: Android 15 did not report a live V250 process.'
+            find "$RELEASE_DIR/android15" -maxdepth 1 -type f -printf '%f (%s bytes)\n' | sort || true
+            exit 1
+          }
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RELEASE_DIR/apk-signature-verification.txt"
+          grep -Eq "versionCode='250'.*versionName='1\\.0\\.250'" "$RELEASE_DIR/v250-badging.txt"
+          echo 'ACCEPTED: independent ID/elevation positions, Properties persistence, DXF style output, payload preservation, signature and Android 15 update/launch passed.'
+
+      - name: Check whether V250 release is already published
+        id: v250_release_check
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RELEASE_JSON="$RUNNER_TEMP/v250-existing-release.json"
+          HTTP_CODE="$(curl --silent --show-error --output "$RELEASE_JSON" --write-out '%{http_code}' \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v1.0.250")"
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            test "$(jq -r '.tag_name // empty' "$RELEASE_JSON")" = 'v1.0.250'
+            for asset in 'SurveyQuant_v1.0.250_FREE_ANDROID.apk' 'README_V250_AR.md' 'SHA256SUMS.txt'; do
+              jq -e --arg name "$asset" 'any(.assets[]?; .name == $name)' "$RELEASE_JSON" >/dev/null || {
+                echo "ERROR: immutable V250 release exists but is missing asset: $asset" >&2
+                echo 'Do not overwrite an existing immutable release.' >&2
+                exit 1
+              }
+            done
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+            echo 'PASS: all required assets already exist in immutable V250 release; publication skipped.'
+          elif [[ "$HTTP_CODE" == "404" ]]; then
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+            echo 'PASS: V250 release does not exist yet; safe to create.'
+          else
+            echo "ERROR: unable to check V250 release state (GitHub API HTTP $HTTP_CODE)." >&2
+            cat "$RELEASE_JSON" >&2
+            exit 1
+          fi
+
+      - name: Publish V250 GitHub release
+        if: success() && steps.v250_release_check.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.250
+          name: SurveyQuant v1.0.250 - Civil Point Label Style and Properties
+          body_path: ${{ runner.temp }}/sq250-release/README_V250_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            ${{ runner.temp }}/sq250-release/SurveyQuant_v1.0.250_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq250-release/README_V250_AR.md
+            ${{ runner.temp }}/sq250-release/SHA256SUMS.txt
