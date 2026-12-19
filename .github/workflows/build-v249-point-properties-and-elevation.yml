@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "SurveyQuant_V249_PATCH_PACKAGE.zip"
+      - "SurveyQuant_V249_PATCH_PACKAGE_FIXED.zip"
       - ".github/workflows/build-v249-point-properties-and-elevation.yml"
 
 permissions:
@@ -39,8 +39,22 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V249_PATCH_PACKAGE.zip"
-          test -s "$PACKAGE" || { echo 'ERROR: SurveyQuant_V249_PATCH_PACKAGE.zip is missing from repository root.'; exit 1; }
+          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V249_PATCH_PACKAGE_FIXED.zip"
+          test -f "$PACKAGE" || { echo 'ERROR: SurveyQuant_V249_PATCH_PACKAGE_FIXED.zip is missing from repository root.'; exit 1; }
+          PACKAGE_BYTES="$(stat -c '%s' "$PACKAGE")"
+          if [ "$PACKAGE_BYTES" -lt 1000000 ]; then
+            echo "ERROR: SurveyQuant_V249_PATCH_PACKAGE_FIXED.zip is not the binary ZIP archive. Actual size: ${PACKAGE_BYTES} bytes; expected approximately 3.2 MB. Upload the downloaded ZIP file itself using GitHub Add file -> Upload files; do not create/edit a text file with the same name."
+            od -An -tx1 -N16 "$PACKAGE" || true
+            exit 1
+          fi
+          PACKAGE_SHA256="$(sha256sum "$PACKAGE" | awk '{print $1}')"
+          EXPECTED_PACKAGE_SHA256="0f07b458dd059efdf3e56cbcc5fbe3a0b1a2e5a72b236d0693695d86f9da3a49"
+          if [ "$PACKAGE_SHA256" != "$EXPECTED_PACKAGE_SHA256" ]; then
+            echo "ERROR: V249 package SHA-256 mismatch. Actual: $PACKAGE_SHA256; expected: $EXPECTED_PACKAGE_SHA256. Re-upload the supplied binary ZIP unchanged."
+            exit 1
+          fi
+          ZIP_MAGIC="$(od -An -tx1 -N4 "$PACKAGE" | tr -d ' \n')"
+          test "$ZIP_MAGIC" = '504b0304' || { echo "ERROR: invalid ZIP signature: $ZIP_MAGIC"; exit 1; }
           unzip -tq "$PACKAGE"
           PACKAGE_DIR="$RUNNER_TEMP/sq249-package"
           rm -rf "$PACKAGE_DIR" && mkdir -p "$PACKAGE_DIR"
