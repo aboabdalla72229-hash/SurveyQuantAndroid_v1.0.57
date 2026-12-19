@@ -139,6 +139,9 @@ jobs:
             "$SQ248_PACKAGE_DIR/SQ248_PATCH_APK.py" \
             "$SQ248_PACKAGE_DIR/SQ248_VALIDATE_HTML_SCRIPTS.py" \
             "$SQ248_PACKAGE_DIR/SQ248_VERIFY_APK_PRESERVATION.py"
+          test -s "$SQ248_PACKAGE_DIR/SQ248_INTERNAL_SURFACE.js" || { echo 'ERROR: V248 regression engine file is missing.'; exit 1; }
+          grep -Fq "require('./SQ248_INTERNAL_SURFACE.js')" "$SQ248_PACKAGE_DIR/SQ248_REGRESSION_TEST.js" || { echo 'ERROR: V248 regression test must load SQ248_INTERNAL_SURFACE.js from the same package.'; exit 1; }
+          if grep -Fq "SQ247_INTERNAL_SURFACE.js" "$SQ248_PACKAGE_DIR/SQ248_REGRESSION_TEST.js"; then echo 'ERROR: stale V247 engine reference remains in the V248 regression test.'; exit 1; fi
           node --check "$SQ248_PACKAGE_DIR/SQ248_INTERNAL_SURFACE.js"
           node --check "$SQ248_PACKAGE_DIR/SQ248_REGRESSION_TEST.js"
           node --check "$SQ248_PACKAGE_DIR/SQ248_HTML_INTEGRATION_TEST.js"
