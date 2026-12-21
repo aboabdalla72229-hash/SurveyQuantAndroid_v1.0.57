@@ -19,7 +19,9 @@ concurrency:
 
 jobs:
   build-test-release-v254:
-    runs-on: ubuntu-latest
+    # Playwright 1.56.0 used by this workflow does not support the ubuntu-26.04
+    # runner image. Pin the CI image to Ubuntu 24.04 for deterministic browser tests.
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
