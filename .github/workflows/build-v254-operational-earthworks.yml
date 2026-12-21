@@ -244,34 +244,67 @@ jobs:
             exit 0
           fi
 
-          echo "V254 first Android 15 launch test failed with exit code $TEST_STATUS; collecting diagnostics and trying one clean launch." | tee "$OUT/retry-diagnostic.txt"
+          echo "V254 first Android 15 launch test failed with exit code $TEST_STATUS; collecting diagnostics and applying a runtime-permission-aware retry." | tee "$OUT/retry-diagnostic.txt"
           adb -s emulator-5554 logcat -b all -d -v threadtime > "$OUT/logcat-v254-first-attempt.txt" 2>&1 || true
           adb -s emulator-5554 shell dumpsys activity activities > "$OUT/activity-v254-first-attempt.txt" 2>&1 || true
           adb -s emulator-5554 shell dumpsys activity exit-info com.surveyquant.app > "$OUT/exit-info-v254-first-attempt.txt" 2>&1 || true
           adb -s emulator-5554 shell dumpsys package com.surveyquant.app > "$OUT/package-v254-first-attempt.txt" 2>&1 || true
 
+          # Android 15 displays GrantPermissionsActivity when the app first requests
+          # CAMERA and POST_NOTIFICATIONS. The recorded failed run confirms these
+          # permissions were still denied and the permission UI was top-resumed.
+          for permission in android.permission.CAMERA android.permission.POST_NOTIFICATIONS; do
+            if ! adb -s emulator-5554 shell pm grant com.surveyquant.app "$permission" >/dev/null 2>&1; then
+              echo "ERROR: Could not grant runtime permission: $permission" | tee -a "$OUT/retry-diagnostic.txt"
+              adb -s emulator-5554 shell dumpsys package com.surveyquant.app > "$OUT/package-permission-grant-failure.txt" 2>&1 || true
+              exit 1
+            fi
+          done
+
+          adb -s emulator-5554 shell dumpsys package com.surveyquant.app > "$OUT/package-after-permission-grant.txt" 2>&1
+          grep -Fq 'android.permission.CAMERA: granted=true' "$OUT/package-after-permission-grant.txt" || {
+            echo 'ERROR: CAMERA permission was not granted.' | tee -a "$OUT/retry-diagnostic.txt"
+            exit 1
+          }
+          grep -Fq 'android.permission.POST_NOTIFICATIONS: granted=true' "$OUT/package-after-permission-grant.txt" || {
+            echo 'ERROR: POST_NOTIFICATIONS permission was not granted.' | tee -a "$OUT/retry-diagnostic.txt"
+            exit 1
+          }
+
           adb -s emulator-5554 shell am force-stop com.surveyquant.app || true
           adb -s emulator-5554 logcat -c || true
-          adb -s emulator-5554 shell monkey -p com.surveyquant.app 1 > "$OUT/launch-v254-retry.txt" 2>&1
-          sleep 15
-          PID="$(adb -s emulator-5554 shell pidof com.surveyquant.app 2>/dev/null | tr -d '\r' | awk '{print $1}')"
-          adb -s emulator-5554 shell dumpsys activity activities > "$OUT/activity-v254.txt" 2>&1
-          adb -s emulator-5554 logcat -b all -d -v threadtime > "$OUT/logcat-v254.txt" 2>&1
-          if ! [[ "$PID" =~ ^[0-9]+$ ]]; then
-            adb -s emulator-5554 shell dumpsys activity exit-info com.surveyquant.app > "$OUT/exit-info-v254.txt" 2>&1 || true
-            echo "FAIL: V254 process did not remain alive after clean retry. First attempt exit=$TEST_STATUS." | tee -a "$OUT/retry-diagnostic.txt"
+          if ! adb -s emulator-5554 shell am start -W -n com.surveyquant.app/.MainActivity > "$OUT/launch-v254-retry.txt" 2>&1; then
+            echo 'ERROR: Explicit MainActivity launch command failed.' | tee -a "$OUT/retry-diagnostic.txt"
+            cat "$OUT/launch-v254-retry.txt" >> "$OUT/retry-diagnostic.txt"
+            adb -s emulator-5554 logcat -b all -d -v threadtime > "$OUT/logcat-v254-retry-launch-failure.txt" 2>&1 || true
             exit 1
           fi
-          if ! grep -Fq 'com.surveyquant.app/.MainActivity' "$OUT/activity-v254.txt"; then
-            echo 'FAIL: V254 process exists but MainActivity is not the active application activity.' | tee -a "$OUT/retry-diagnostic.txt"
+
+          PID=""
+          ACTIVE=0
+          for attempt in $(seq 1 30); do
+            PID="$(adb -s emulator-5554 shell pidof com.surveyquant.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+            adb -s emulator-5554 shell dumpsys activity activities > "$OUT/activity-v254.txt" 2>&1 || true
+            if [[ "$PID" =~ ^[0-9]+$ ]] && grep -Eq 'topResumedActivity=.*com[.]surveyquant[.]app/[.]MainActivity|ResumedActivity:.*com[.]surveyquant[.]app/[.]MainActivity|Resumed:.*com[.]surveyquant[.]app/[.]MainActivity' "$OUT/activity-v254.txt"; then
+              ACTIVE=1
+              break
+            fi
+            sleep 1
+          done
+          adb -s emulator-5554 logcat -b all -d -v threadtime > "$OUT/logcat-v254.txt" 2>&1 || true
+
+          if ! [[ "$PID" =~ ^[0-9]+$ ]] || [ "$ACTIVE" -ne 1 ]; then
+            adb -s emulator-5554 shell dumpsys activity exit-info com.surveyquant.app > "$OUT/exit-info-v254.txt" 2>&1 || true
+            echo 'FAIL: V254 MainActivity did not become the resumed activity after granting runtime permissions.' | tee -a "$OUT/retry-diagnostic.txt"
             exit 1
           fi
           if grep -q 'FATAL EXCEPTION' "$OUT/logcat-v254.txt"; then
             echo 'FAIL: Android reported a fatal application exception after retry.' | tee -a "$OUT/retry-diagnostic.txt"
             exit 1
           fi
+
           printf 'SQ254_API35=PASS PID=%s VERSION=254\n' "$PID" > "$OUT/emulator-status.txt"
-          echo 'PASS: V254 clean retry is running with MainActivity active and no fatal exception.' | tee -a "$OUT/retry-diagnostic.txt"
+          echo 'PASS: V254 MainActivity is alive and resumed after runtime permissions were granted; no fatal exception.' | tee -a "$OUT/retry-diagnostic.txt"
           BASH
           chmod +x "$WRAPPER"
           bash -n "$WRAPPER"
@@ -307,7 +340,7 @@ jobs:
           grep -q '"auto_survey_loaded": true' "$R/browser-command-regression.log"
           grep -q '"result": "PASS"' "$R/preservation-check.log"
           grep -Eq '^SQ254_API35=PASS PID=[0-9]+ VERSION=254$' "$R/android15/emulator-status.txt"
-          grep -q 'com.surveyquant.app/.MainActivity' "$R/android15/activity-v254.txt"
+          grep -Eq 'topResumedActivity=.*com[.]surveyquant[.]app/[.]MainActivity|ResumedActivity:.*com[.]surveyquant[.]app/[.]MainActivity|Resumed:.*com[.]surveyquant[.]app/[.]MainActivity' "$R/android15/activity-v254.txt"
           if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v254.txt"; then echo 'FATAL EXCEPTION in Android logcat'; exit 1; fi
           grep -q 'Verified using v1 scheme (JAR signing): true' "$R/apk-signature-verification.txt"
           grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$R/apk-signature-verification.txt"
