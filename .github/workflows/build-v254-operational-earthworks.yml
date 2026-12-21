@@ -371,7 +371,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Check V254 release tag is not already occupied
+      - name: Check V254 release tag and verify an existing immutable APK
         id: release-check
         if: success()
         env:
@@ -385,9 +385,35 @@ jobs:
             --header "Authorization: Bearer $GH_TOKEN" \
             --header 'X-GitHub-Api-Version: 2022-11-28' \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v1.0.254")"
-          if [[ "$CODE" == '200' ]]; then echo 'ERROR: immutable V254 release already exists.'; exit 1
-          elif [[ "$CODE" == '404' ]]; then echo 'exists=false' >> "$GITHUB_OUTPUT"
-          else echo "ERROR: release check HTTP $CODE"; cat "$JSON"; exit 1; fi
+
+          if [[ "$CODE" == '404' ]]; then
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+            echo 'PASS: V254 tag is free; the release will be published.'
+          elif [[ "$CODE" == '200' ]]; then
+            # Published GitHub releases are immutable. A repeat run must not fail
+            # merely because the same tested APK was already released. Verify the
+            # existing release asset byte-for-byte before treating this as success.
+            EXISTING_URL="$(jq -er '.assets[] | select(.name == "SurveyQuant_v1.0.254_FREE_ANDROID.apk") | .browser_download_url' "$JSON" | head -n 1)"
+            EXISTING_APK="$RUNNER_TEMP/v254-existing-asset.apk"
+            curl --fail --silent --show-error --location "$EXISTING_URL" --output "$EXISTING_APK"
+            test -s "$EXISTING_APK"
+            BUILT_SHA="$(sha256sum "$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.254_FREE_ANDROID.apk" | awk '{print $1}')"
+            RELEASED_SHA="$(sha256sum "$EXISTING_APK" | awk '{print $1}')"
+            if [[ "$BUILT_SHA" == "$RELEASED_SHA" ]]; then
+              echo 'exists=true' >> "$GITHUB_OUTPUT"
+              echo "PASS: immutable V254 release already contains the identical tested APK (SHA-256 $BUILT_SHA). Publication safely skipped; this rerun is accepted."
+            else
+              echo 'ERROR: immutable V254 tag exists but its APK differs from this build.'
+              echo "Built SHA-256: $BUILT_SHA"
+              echo "Released SHA-256: $RELEASED_SHA"
+              echo 'Do not overwrite the immutable release. Increment the app version and tag for a genuinely different APK.'
+              exit 1
+            fi
+          else
+            echo "ERROR: release check HTTP $CODE"
+            cat "$JSON"
+            exit 1
+          fi
 
       - name: Publish V254 release
         if: success() && steps.release-check.outputs.exists == 'false'
