@@ -1,5 +1,5 @@
-name: Build SurveyQuant v1.0.254 - Operational Surface and Earthworks
-run-name: SurveyQuant V254 - Fix Window Binding / Auto Read / Project / Surface / Quantity Actions
+name: Build SurveyQuant v1.0.255 - Operational Surface and Earthworks
+run-name: SurveyQuant V255 - Fix Window Binding / Auto Read / Project / Surface / Quantity Actions
 
 on:
   workflow_dispatch:
@@ -14,11 +14,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: surveyquant-v254-operational-earthworks-${{ github.ref }}
+  group: surveyquant-v255-operational-earthworks-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-test-release-v254:
+  build-test-release-v255:
     # Playwright 1.56.0 used by this workflow does not support the ubuntu-26.04
     # runner image. Pin the CI image to Ubuntu 24.04 for deterministic browser tests.
     runs-on: ubuntu-24.04
@@ -54,8 +54,38 @@ jobs:
             README_V254_AR.md
           )
           for f in "${required[@]}"; do test -s "$PACKAGE_DIR/$f" || { echo "Missing package member: $f"; exit 1; }; done
-          echo "SQ254_PACKAGE_DIR=$PACKAGE_DIR" >> "$GITHUB_ENV"
-          echo 'PASS: V254 source archive is intact and all required source/test files exist.'
+
+          # V1.0.254 is already an immutable release. The source package now produces
+          # a different HTML payload, so stage this exact tested build as V1.0.255.
+          # Only this temporary copy is changed. The repository ZIP stays byte-identical.
+          STAGED_DIR="$RUNNER_TEMP/sq255-package"
+          rm -rf "$STAGED_DIR" && cp -a "$PACKAGE_DIR" "$STAGED_DIR"
+          python3 - "$STAGED_DIR" <<'PYVERSION'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          def replace_exact(name, old, new, expected):
+              p = root / name
+              s = p.read_text(encoding='utf-8')
+              count = s.count(old)
+              if count != expected:
+                  raise SystemExit(f'{name}: expected {expected} occurrence(s) of {old!r}, found {count}')
+              p.write_text(s.replace(old, new), encoding='utf-8')
+
+          replace_exact('SQ254_PATCH_HTML.py', '1000254', '1000255', 2)
+          replace_exact('SQ254_PATCH_APK.py', 'TARGET_VERSION=254', 'TARGET_VERSION=255', 1)
+          replace_exact('SQ254_PATCH_APK.py', '1.0.254', '1.0.255', 3)
+          replace_exact('SQ254_PATCH_APK.py', '1000254', '1000255', 1)
+          replace_exact('SQ254_PATCH_APK.py', "'target_version':254", "'target_version':255", 1)
+          replace_exact('SQ254_HTML_INTEGRATION_TEST.py', '1000254', '1000255', 1)
+          replace_exact('SQ254_ANDROID15_TEST.sh', 'versionCode=254', 'versionCode=255', 1)
+          replace_exact('SQ254_ANDROID15_TEST.sh', 'VERSION=254', 'VERSION=255', 1)
+          replace_exact('README_V254_AR.md', 'V1.0.254', 'V1.0.255', 1)
+          (root / 'README_V254_AR.md').rename(root / 'README_V255_AR.md')
+          print('PASS: staged V255 version identity; original source ZIP unchanged.')
+          PYVERSION
+          echo "SQ254_PACKAGE_DIR=$STAGED_DIR" >> "$GITHUB_ENV"
+          echo 'PASS: V254 feature package validated and staged as new immutable app release V255.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
@@ -133,7 +163,7 @@ jobs:
           python3 SQ254_VALIDATE_HTML_SCRIPTS.py "$RUNNER_TEMP/sq254-build/index-v254.html" | tee "$RUNNER_TEMP/sq254-release/inline-script-syntax.log"
           python3 SQ254_EXTRACT_MODULE.py "$RUNNER_TEMP/sq254-build/index-v254.html" "$RUNNER_TEMP/sq254-build/SQ254_EARTHWORKS.js"
           cp SQ254_EARTHWORKS_TEST.js "$RUNNER_TEMP/sq254-build/SQ254_EARTHWORKS_TEST.js"
-          cp README_V254_AR.md "$RUNNER_TEMP/sq254-release/README_V254_AR.md"
+          cp README_V255_AR.md "$RUNNER_TEMP/sq254-release/README_V255_AR.md"
           cd "$RUNNER_TEMP/sq254-build"
           node --check SQ254_EARTHWORKS.js
           node SQ254_EARTHWORKS_TEST.js | tee "$RUNNER_TEMP/sq254-release/earthworks-regression.log"
@@ -170,13 +200,13 @@ jobs:
           python3 SQ254_PATCH_APK.py \
             --base-apk "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.253_BASE.apk" \
             --index-html "$RUNNER_TEMP/sq254-build/index-v254.html" \
-            --output-apk "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.254_UNSIGNED.apk" \
+            --output-apk "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.255_UNSIGNED.apk" \
             --report "$RUNNER_TEMP/sq254-release/SQ254_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq254-release/patch-report.log"
           python3 SQ254_VERIFY_APK_PRESERVATION.py \
             "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.253_BASE.apk" \
-            "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.254_UNSIGNED.apk" | tee "$RUNNER_TEMP/sq254-release/preservation-check.log"
+            "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.255_UNSIGNED.apk" | tee "$RUNNER_TEMP/sq254-release/preservation-check.log"
           grep -q '"result": "PASS"' "$RUNNER_TEMP/sq254-release/preservation-check.log"
-          unzip -tq "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.254_UNSIGNED.apk"
+          unzip -tq "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.255_UNSIGNED.apk"
 
       - name: Align, sign and verify V254 with the existing release key
         shell: bash
@@ -187,11 +217,11 @@ jobs:
           done
           SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
           STORE="$RUNNER_TEMP/surveyquant-release.jks"
-          ALIGNED="$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.254_ALIGNED.apk"
-          FINAL="$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.254_FREE_ANDROID.apk"
+          ALIGNED="$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.255_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.255_FREE_ANDROID.apk"
           printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
           test -s "$STORE"
-          "$SDK_BUILD/zipalign" -f -p 4 "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.254_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/zipalign" -f -p 4 "$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.255_UNSIGNED.apk" "$ALIGNED"
           "$SDK_BUILD/apksigner" sign \
             --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
             --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
@@ -206,14 +236,14 @@ jobs:
           "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
           NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
           test "$NEW_CERT" = "$BASE_CERT"
-          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq254-release/v254-badging.txt"
-          grep -Eq "versionCode='254'.*versionName='1\\.0\\.254'" "$RUNNER_TEMP/sq254-release/v254-badging.txt"
-          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq254-release/v254-badging.txt"
-          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq254-release/v254-badging.txt"
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq254-release/v255-badging.txt"
+          grep -Eq "versionCode='255'.*versionName='1\\.0\\.255'" "$RUNNER_TEMP/sq254-release/v255-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq254-release/v255-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq254-release/v255-badging.txt"
           unzip -tq "$FINAL"
-          (cd "$RUNNER_TEMP/sq254-release" && sha256sum SurveyQuant_v1.0.254_FREE_ANDROID.apk > SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/sq254-release" && sha256sum SurveyQuant_v1.0.255_FREE_ANDROID.apk > SHA256SUMS.txt)
           rm -f "$ALIGNED" "$STORE"
-          echo "PASS: V254 Android version, minSdk, APK signature and release key match verified."
+          echo "PASS: V255 Android version, minSdk, APK signature and release key match verified."
 
       - name: Confirm KVM availability for Android emulator
         shell: bash
@@ -233,7 +263,7 @@ jobs:
           set -Eeuo pipefail
           OUT="$RUNNER_TEMP/sq254-release/android15"
           BASE="$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.253_BASE.apk"
-          FINAL="$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.254_FREE_ANDROID.apk"
+          FINAL="$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.255_FREE_ANDROID.apk"
           mkdir -p "$OUT"
 
           set +e
@@ -303,14 +333,14 @@ jobs:
             exit 1
           fi
 
-          printf 'SQ254_API35=PASS PID=%s VERSION=254\n' "$PID" > "$OUT/emulator-status.txt"
+          printf 'SQ254_API35=PASS PID=%s VERSION=255\n' "$PID" > "$OUT/emulator-status.txt"
           echo 'PASS: V254 MainActivity is alive and resumed after runtime permissions were granted; no fatal exception.' | tee -a "$OUT/retry-diagnostic.txt"
           BASH
           chmod +x "$WRAPPER"
           bash -n "$WRAPPER"
           echo 'PASS: Android 15 wrapper syntax validated.'
 
-      - name: Install V253 and update to V254 on Android 15 API 35
+      - name: Install V253 and update to V255 on Android 15 API 35
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -326,12 +356,12 @@ jobs:
           emulator-options: -no-window -gpu software -feature -Vulkan -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
           script: bash "$RUNNER_TEMP/sq254-android15-wrapper.sh"
 
-      - name: Final V254 acceptance gate
+      - name: Final V255 acceptance gate
         shell: bash
         run: |
           set -Eeuo pipefail
           R="$RUNNER_TEMP/sq254-release"
-          test -s "$R/SurveyQuant_v1.0.254_FREE_ANDROID.apk"
+          test -s "$R/SurveyQuant_v1.0.255_FREE_ANDROID.apk"
           test -s "$R/SHA256SUMS.txt"
           # The integration-test success wording is intentionally matched by its
           # stable PASS prefix: the detailed checklist wording can evolve by patch.
@@ -341,23 +371,23 @@ jobs:
           grep -q '"auto_board_loaded": true' "$R/browser-command-regression.log"
           grep -q '"auto_survey_loaded": true' "$R/browser-command-regression.log"
           grep -q '"result": "PASS"' "$R/preservation-check.log"
-          grep -Eq '^SQ254_API35=PASS PID=[0-9]+ VERSION=254$' "$R/android15/emulator-status.txt"
+          grep -Eq '^SQ254_API35=PASS PID=[0-9]+ VERSION=255$' "$R/android15/emulator-status.txt"
           grep -Eq 'topResumedActivity=.*com[.]surveyquant[.]app/[.]MainActivity|ResumedActivity:.*com[.]surveyquant[.]app/[.]MainActivity|Resumed:.*com[.]surveyquant[.]app/[.]MainActivity' "$R/android15/activity-v254.txt"
           if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v254.txt"; then echo 'FATAL EXCEPTION in Android logcat'; exit 1; fi
           grep -q 'Verified using v1 scheme (JAR signing): true' "$R/apk-signature-verification.txt"
           grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$R/apk-signature-verification.txt"
           grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$R/apk-signature-verification.txt"
-          grep -Eq "versionCode='254'.*versionName='1\\.0\\.254'" "$R/v254-badging.txt"
-          echo 'ACCEPTED: V254 functional browser regression, exact V253 baseline patch, unchanged single-layer mode, payload preservation, matching signer and Android 15 update/launch all passed.'
+          grep -Eq "versionCode='255'.*versionName='1\\.0\\.255'" "$R/v255-badging.txt"
+          echo 'ACCEPTED: V255 functional browser regression, exact V253 baseline patch, unchanged single-layer mode, payload preservation, matching signer and Android 15 update/launch all passed.'
 
-      - name: Upload V254 APK and test evidence
+      - name: Upload V255 APK and test evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SurveyQuant-v1.0.254-AUTO-LOAD-SURFACE-TOOLS
+          name: SurveyQuant-v1.0.255-AUTO-LOAD-SURFACE-TOOLS
           path: |
-            ${{ runner.temp }}/sq254-release/SurveyQuant_v1.0.254_FREE_ANDROID.apk
-            ${{ runner.temp }}/sq254-release/README_V254_AR.md
+            ${{ runner.temp }}/sq254-release/SurveyQuant_v1.0.255_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq254-release/README_V255_AR.md
             ${{ runner.temp }}/sq254-release/SHA256SUMS.txt
             ${{ runner.temp }}/sq254-release/SQ254_PATCH_REPORT.json
             ${{ runner.temp }}/sq254-release/patch-report.log
@@ -368,12 +398,12 @@ jobs:
             ${{ runner.temp }}/sq254-release/browser-command-regression.log
             ${{ runner.temp }}/sq254-release/apk-signature-verification.txt
             ${{ runner.temp }}/sq254-release/v253-badging.txt
-            ${{ runner.temp }}/sq254-release/v254-badging.txt
+            ${{ runner.temp }}/sq254-release/v255-badging.txt
             ${{ runner.temp }}/sq254-release/android15/**
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Check V254 release tag and verify an existing immutable APK
+      - name: Check V255 release tag and verify an existing immutable APK
         id: release-check
         if: success()
         env:
@@ -381,31 +411,31 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          JSON="$RUNNER_TEMP/v254-existing-release.json"
+          JSON="$RUNNER_TEMP/v255-existing-release.json"
           CODE="$(curl --silent --show-error --output "$JSON" --write-out '%{http_code}' \
             --header 'Accept: application/vnd.github+json' \
             --header "Authorization: Bearer $GH_TOKEN" \
             --header 'X-GitHub-Api-Version: 2022-11-28' \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v1.0.254")"
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v1.0.255")"
 
           if [[ "$CODE" == '404' ]]; then
             echo 'exists=false' >> "$GITHUB_OUTPUT"
-            echo 'PASS: V254 tag is free; the release will be published.'
+            echo 'PASS: V255 tag is free; the release will be published.'
           elif [[ "$CODE" == '200' ]]; then
             # Published GitHub releases are immutable. A repeat run must not fail
             # merely because the same tested APK was already released. Verify the
             # existing release asset byte-for-byte before treating this as success.
-            EXISTING_URL="$(jq -er '.assets[] | select(.name == "SurveyQuant_v1.0.254_FREE_ANDROID.apk") | .browser_download_url' "$JSON" | head -n 1)"
-            EXISTING_APK="$RUNNER_TEMP/v254-existing-asset.apk"
+            EXISTING_URL="$(jq -er '.assets[] | select(.name == "SurveyQuant_v1.0.255_FREE_ANDROID.apk") | .browser_download_url' "$JSON" | head -n 1)"
+            EXISTING_APK="$RUNNER_TEMP/v255-existing-asset.apk"
             curl --fail --silent --show-error --location "$EXISTING_URL" --output "$EXISTING_APK"
             test -s "$EXISTING_APK"
-            BUILT_SHA="$(sha256sum "$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.254_FREE_ANDROID.apk" | awk '{print $1}')"
+            BUILT_SHA="$(sha256sum "$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.255_FREE_ANDROID.apk" | awk '{print $1}')"
             RELEASED_SHA="$(sha256sum "$EXISTING_APK" | awk '{print $1}')"
             if [[ "$BUILT_SHA" == "$RELEASED_SHA" ]]; then
               echo 'exists=true' >> "$GITHUB_OUTPUT"
-              echo "PASS: immutable V254 release already contains the identical tested APK (SHA-256 $BUILT_SHA). Publication safely skipped; this rerun is accepted."
+              echo "PASS: immutable V255 release already contains the identical tested APK (SHA-256 $BUILT_SHA). Publication safely skipped; this rerun is accepted."
             else
-              echo 'ERROR: immutable V254 tag exists but its APK differs from this build.'
+              echo 'ERROR: immutable V255 tag exists but its APK differs from this build.'
               echo "Built SHA-256: $BUILT_SHA"
               echo "Released SHA-256: $RELEASED_SHA"
               echo 'Do not overwrite the immutable release. Increment the app version and tag for a genuinely different APK.'
@@ -417,19 +447,19 @@ jobs:
             exit 1
           fi
 
-      - name: Publish V254 release
+      - name: Publish V255 release
         if: success() && steps.release-check.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.254
-          name: SurveyQuant v1.0.254 - Automatic Surface / Working Commands / Quantity Exports
-          body_path: ${{ runner.temp }}/sq254-package/README_V254_AR.md
+          tag_name: v1.0.255
+          name: SurveyQuant v1.0.255 - Automatic Surface / Working Commands / Quantity Exports
+          body_path: ${{ runner.temp }}/sq255-package/README_V255_AR.md
           draft: false
           prerelease: false
           make_latest: true
           fail_on_unmatched_files: true
           overwrite_files: false
           files: |
-            ${{ runner.temp }}/sq254-release/SurveyQuant_v1.0.254_FREE_ANDROID.apk
-            ${{ runner.temp }}/sq254-package/README_V254_AR.md
+            ${{ runner.temp }}/sq254-release/SurveyQuant_v1.0.255_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq255-package/README_V255_AR.md
             ${{ runner.temp }}/sq254-release/SHA256SUMS.txt
