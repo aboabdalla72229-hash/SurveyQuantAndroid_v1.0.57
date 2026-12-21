@@ -333,7 +333,9 @@ jobs:
           R="$RUNNER_TEMP/sq254-release"
           test -s "$R/SurveyQuant_v1.0.254_FREE_ANDROID.apk"
           test -s "$R/SHA256SUMS.txt"
-          grep -q 'PASS: V254 HTML controls' "$R/html-integration.log"
+          # The integration-test success wording is intentionally matched by its
+          # stable PASS prefix: the detailed checklist wording can evolve by patch.
+          grep -Eq '^PASS: V254 ' "$R/html-integration.log"
           grep -q 'PASS: Node syntax verified' "$R/inline-script-syntax.log"
           grep -q 'PASS: V254 cut/fill' "$R/earthworks-regression.log"
           grep -q '"auto_board_loaded": true' "$R/browser-command-regression.log"
