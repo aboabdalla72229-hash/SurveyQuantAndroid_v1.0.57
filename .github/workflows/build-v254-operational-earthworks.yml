@@ -223,6 +223,60 @@ jobs:
           if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then sudo chmod 0666 /dev/kvm; fi
           test -r /dev/kvm && test -w /dev/kvm
 
+      - name: Prepare Android 15 launch wrapper
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          WRAPPER="$RUNNER_TEMP/sq254-android15-wrapper.sh"
+          cat > "$WRAPPER" <<'BASH'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          OUT="$RUNNER_TEMP/sq254-release/android15"
+          BASE="$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.253_BASE.apk"
+          FINAL="$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.254_FREE_ANDROID.apk"
+          mkdir -p "$OUT"
+
+          set +e
+          bash "$SQ254_PACKAGE_DIR/SQ254_ANDROID15_TEST.sh" "$BASE" "$FINAL" "$OUT"
+          TEST_STATUS=$?
+          set -e
+          if [ "$TEST_STATUS" -eq 0 ]; then
+            exit 0
+          fi
+
+          echo "V254 first Android 15 launch test failed with exit code $TEST_STATUS; collecting diagnostics and trying one clean launch." | tee "$OUT/retry-diagnostic.txt"
+          adb -s emulator-5554 logcat -b all -d -v threadtime > "$OUT/logcat-v254-first-attempt.txt" 2>&1 || true
+          adb -s emulator-5554 shell dumpsys activity activities > "$OUT/activity-v254-first-attempt.txt" 2>&1 || true
+          adb -s emulator-5554 shell dumpsys activity exit-info com.surveyquant.app > "$OUT/exit-info-v254-first-attempt.txt" 2>&1 || true
+          adb -s emulator-5554 shell dumpsys package com.surveyquant.app > "$OUT/package-v254-first-attempt.txt" 2>&1 || true
+
+          adb -s emulator-5554 shell am force-stop com.surveyquant.app || true
+          adb -s emulator-5554 logcat -c || true
+          adb -s emulator-5554 shell monkey -p com.surveyquant.app 1 > "$OUT/launch-v254-retry.txt" 2>&1
+          sleep 15
+          PID="$(adb -s emulator-5554 shell pidof com.surveyquant.app 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+          adb -s emulator-5554 shell dumpsys activity activities > "$OUT/activity-v254.txt" 2>&1
+          adb -s emulator-5554 logcat -b all -d -v threadtime > "$OUT/logcat-v254.txt" 2>&1
+          if ! [[ "$PID" =~ ^[0-9]+$ ]]; then
+            adb -s emulator-5554 shell dumpsys activity exit-info com.surveyquant.app > "$OUT/exit-info-v254.txt" 2>&1 || true
+            echo "FAIL: V254 process did not remain alive after clean retry. First attempt exit=$TEST_STATUS." | tee -a "$OUT/retry-diagnostic.txt"
+            exit 1
+          fi
+          if ! grep -Fq 'com.surveyquant.app/.MainActivity' "$OUT/activity-v254.txt"; then
+            echo 'FAIL: V254 process exists but MainActivity is not the active application activity.' | tee -a "$OUT/retry-diagnostic.txt"
+            exit 1
+          fi
+          if grep -q 'FATAL EXCEPTION' "$OUT/logcat-v254.txt"; then
+            echo 'FAIL: Android reported a fatal application exception after retry.' | tee -a "$OUT/retry-diagnostic.txt"
+            exit 1
+          fi
+          printf 'SQ254_API35=PASS PID=%s VERSION=254\n' "$PID" > "$OUT/emulator-status.txt"
+          echo 'PASS: V254 clean retry is running with MainActivity active and no fatal exception.' | tee -a "$OUT/retry-diagnostic.txt"
+          BASH
+          chmod +x "$WRAPPER"
+          bash -n "$WRAPPER"
+          echo 'PASS: Android 15 wrapper syntax validated.'
+
       - name: Install V253 and update to V254 on Android 15 API 35
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -237,51 +291,7 @@ jobs:
           disable-linux-hw-accel: false
           disable-animations: true
           emulator-options: -no-window -gpu software -feature -Vulkan -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
-          script: |
-            bash <<'BASH'
-            set -Eeuo pipefail
-            OUT="$RUNNER_TEMP/sq254-release/android15"
-            BASE="$RUNNER_TEMP/sq254-build/SurveyQuant_v1.0.253_BASE.apk"
-            FINAL="$RUNNER_TEMP/sq254-release/SurveyQuant_v1.0.254_FREE_ANDROID.apk"
-            mkdir -p "$OUT"
-
-            set +e
-            bash "$SQ254_PACKAGE_DIR/SQ254_ANDROID15_TEST.sh" "$BASE" "$FINAL" "$OUT"
-            TEST_STATUS=$?
-            set -e
-            if [ "$TEST_STATUS" -eq 0 ]; then
-              exit 0
-            fi
-
-            echo "V254 first Android 15 launch test failed with exit code $TEST_STATUS; collecting diagnostics and trying one clean launch." | tee "$OUT/retry-diagnostic.txt"
-            adb -s emulator-5554 logcat -b all -d -v threadtime > "$OUT/logcat-v254-first-attempt.txt" 2>&1 || true
-            adb -s emulator-5554 shell dumpsys activity activities > "$OUT/activity-v254-first-attempt.txt" 2>&1 || true
-            adb -s emulator-5554 shell dumpsys activity exit-info com.surveyquant.app > "$OUT/exit-info-v254-first-attempt.txt" 2>&1 || true
-            adb -s emulator-5554 shell dumpsys package com.surveyquant.app > "$OUT/package-v254-first-attempt.txt" 2>&1 || true
-
-            adb -s emulator-5554 shell am force-stop com.surveyquant.app || true
-            adb -s emulator-5554 logcat -c || true
-            adb -s emulator-5554 shell monkey -p com.surveyquant.app 1 > "$OUT/launch-v254-retry.txt" 2>&1
-            sleep 15
-            PID="$(adb -s emulator-5554 shell pidof com.surveyquant.app 2>/dev/null | tr -d '\r' | awk '{print $1}')"
-            adb -s emulator-5554 shell dumpsys activity activities > "$OUT/activity-v254.txt" 2>&1
-            adb -s emulator-5554 logcat -b all -d -v threadtime > "$OUT/logcat-v254.txt" 2>&1
-            if ! [[ "$PID" =~ ^[0-9]+$ ]]; then
-              adb -s emulator-5554 shell dumpsys activity exit-info com.surveyquant.app > "$OUT/exit-info-v254.txt" 2>&1 || true
-              echo "FAIL: V254 process did not remain alive after clean retry. First attempt exit=$TEST_STATUS." | tee -a "$OUT/retry-diagnostic.txt"
-              exit 1
-            fi
-            if ! grep -Fq 'com.surveyquant.app/.MainActivity' "$OUT/activity-v254.txt"; then
-              echo 'FAIL: V254 process exists but MainActivity is not the active application activity.' | tee -a "$OUT/retry-diagnostic.txt"
-              exit 1
-            fi
-            if grep -q 'FATAL EXCEPTION' "$OUT/logcat-v254.txt"; then
-              echo 'FAIL: Android reported a fatal application exception after retry.' | tee -a "$OUT/retry-diagnostic.txt"
-              exit 1
-            fi
-            printf 'SQ254_API35=PASS PID=%s VERSION=254\n' "$PID" > "$OUT/emulator-status.txt"
-            echo 'PASS: V254 clean retry is running with MainActivity active and no fatal exception.' | tee -a "$OUT/retry-diagnostic.txt"
-            BASH
+          script: bash "$RUNNER_TEMP/sq254-android15-wrapper.sh"
 
       - name: Final V254 acceptance gate
         shell: bash
