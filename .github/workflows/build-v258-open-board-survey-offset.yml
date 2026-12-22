@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "SurveyQuant_V258_DELIVERY_BUNDLE.zip"
       - "SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip"
       - ".github/workflows/build-v258-open-board-survey-offset.yml"
 
@@ -34,17 +35,37 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify and unpack the V258 source package
+      - name: Verify and unpack the V258 source package (direct ZIP or delivery bundle)
         shell: bash
         run: |
           set -Eeuo pipefail
-          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip"
-          test -s "$PACKAGE"
+          DIRECT_PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip"
+          DELIVERY_BUNDLE="$GITHUB_WORKSPACE/SurveyQuant_V258_DELIVERY_BUNDLE.zip"
+          PACKAGE="$RUNNER_TEMP/SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip"
+          if [[ -s "$DIRECT_PACKAGE" ]]; then
+            cp "$DIRECT_PACKAGE" "$PACKAGE"
+            echo 'SOURCE_PACKAGE=direct'
+          elif [[ -s "$DELIVERY_BUNDLE" ]]; then
+            unzip -tq "$DELIVERY_BUNDLE"
+            mapfile -t nested_packages < <(unzip -Z1 "$DELIVERY_BUNDLE" | awk '$0 == "SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip" {print}')
+            if [[ "${#nested_packages[@]}" -ne 1 ]]; then
+              echo 'ERROR: delivery bundle must contain exactly one SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip at its root.'
+              unzip -Z1 "$DELIVERY_BUNDLE" | sed -n '1,80p'
+              exit 1
+            fi
+            unzip -p "$DELIVERY_BUNDLE" "${nested_packages[0]}" > "$PACKAGE"
+            test -s "$PACKAGE"
+            echo 'SOURCE_PACKAGE=delivery-bundle'
+          else
+            echo 'ERROR: upload either SurveyQuant_V258_DELIVERY_BUNDLE.zip or SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip to the repository root.'
+            ls -la "$GITHUB_WORKSPACE" | sed -n '1,100p'
+            exit 1
+          fi
           unzip -tq "$PACKAGE"
           unzip -oq "$PACKAGE" -d "$GITHUB_WORKSPACE"
           required=(SQ258_PATCH_HTML.py SQ258_PATCH_APK.py SQ258_PATCH_APK_TEST.py SQ258_HTML_INTEGRATION_TEST.py SQ258_EXTRACT_MODULE.py SQ258_EARTHWORKS_TEST.js SQ258_ANDROID15_TEST.sh README_V258_AR.md)
-          for f in "${required[@]}"; do test -s "$GITHUB_WORKSPACE/$f" || { echo "ERROR: missing V258 source $f"; exit 1; }; done
-          echo 'PASS: V258 source package integrity and required files verified.'
+          for f in "${required[@]}"; do test -s "$GITHUB_WORKSPACE/$f" || { echo "ERROR: missing V258 source $f after extracting package"; exit 1; }; done
+          echo 'PASS: V258 source package integrity and all required files verified.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
