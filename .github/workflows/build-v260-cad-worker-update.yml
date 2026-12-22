@@ -161,11 +161,28 @@ jobs:
           set -Eeuo pipefail
           python3 SQ260_PREPARE_APK_PATCH.py --package SurveyQuant_V259_OPEN_BOARD_PATCH_PACKAGE.zip --output SQ260_PATCH_APK.py | tee "$RUNNER_TEMP/sq260-release/apk-patcher-generation.log"
           python3 -m py_compile SQ260_PATCH_APK.py
-          python3 SQ260_PATCH_APK.py \\
-            --base-apk "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.259_BASE.apk" \\
-            --index-html "$RUNNER_TEMP/sq260-build/index-v260.html" \\
-            --output-apk "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.260_UNSIGNED.apk" \\
-            --report "$RUNNER_TEMP/sq260-release/SQ260_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq260-release/apk-patch.log"
+          # Fail early if the generated patcher does not expose every required CLI option.
+          python3 SQ260_PATCH_APK.py --help > "$RUNNER_TEMP/sq260-release/apk-patcher-help.txt"
+          for option in --base-apk --index-html --output-apk --report; do
+            grep -Fq -- "$option" "$RUNNER_TEMP/sq260-release/apk-patcher-help.txt" || {
+              echo "ERROR: generated APK patcher is missing required CLI option: $option" >&2
+              exit 1
+            }
+          done
+          BASE_APK="$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.259_BASE.apk"
+          PATCHED_HTML="$RUNNER_TEMP/sq260-build/index-v260.html"
+          UNSIGNED_APK="$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.260_UNSIGNED.apk"
+          PATCH_REPORT="$RUNNER_TEMP/sq260-release/SQ260_PATCH_REPORT.json"
+          test -s "$BASE_APK" && test -s "$PATCHED_HTML"
+          PATCH_ARGS=(
+            --base-apk "$BASE_APK"
+            --index-html "$PATCHED_HTML"
+            --output-apk "$UNSIGNED_APK"
+            --report "$PATCH_REPORT"
+          )
+          python3 SQ260_PATCH_APK.py "${PATCH_ARGS[@]}" | tee "$RUNNER_TEMP/sq260-release/apk-patch.log"
+          test -s "$UNSIGNED_APK" || { echo 'ERROR: APK patcher returned success without creating the unsigned APK.' >&2; exit 1; }
+          test -s "$PATCH_REPORT" || { echo 'ERROR: APK patcher returned success without creating its report.' >&2; exit 1; }
           unzip -tq "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.260_UNSIGNED.apk"
           grep -q '"result": "PASS"' "$RUNNER_TEMP/sq260-release/SQ260_PATCH_REPORT.json"
           grep -q '"base_version": 259' "$RUNNER_TEMP/sq260-release/SQ260_PATCH_REPORT.json"
@@ -256,6 +273,7 @@ jobs:
             ${{ runner.temp }}/sq260-release/update-version-regression.log
             ${{ runner.temp }}/sq260-release/worker-load-test.log
             ${{ runner.temp }}/sq260-release/apk-patcher-generation.log
+            ${{ runner.temp }}/sq260-release/apk-patcher-help.txt
             ${{ runner.temp }}/sq260-release/SQ260_PATCH_REPORT.json
             ${{ runner.temp }}/sq260-release/apk-patch.log
             ${{ runner.temp }}/sq260-release/apk-signature-verification.txt
