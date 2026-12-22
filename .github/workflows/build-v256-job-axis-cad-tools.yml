@@ -224,21 +224,58 @@ jobs:
           rm -f "$ALIGNED" "$STORE"
           echo 'PASS: V256 APK version, Android minimum version, package id and original signer verified.'
 
+      - name: Enable KVM permissions for Android 15 emulator
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -e /dev/kvm ]]; then
+            echo 'ERROR: /dev/kvm is missing on this runner. An x86_64 Android 15 emulator cannot boot without KVM.'
+            exit 1
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 0666 /dev/kvm
+          ls -l /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+          echo 'PASS: current runner user can read and write /dev/kvm.'
+
       - name: Install V253 and update to V256 on Android 15 API 35
+        id: android15-emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
           target: google_apis
           arch: x86_64
           profile: pixel_5
+          force-avd-creation: true
           cores: 2
-          ram-size: 4096M
+          ram-size: 3072M
           heap-size: 512M
-          emulator-boot-timeout: 480
+          emulator-boot-timeout: 900
           disable-linux-hw-accel: false
           disable-animations: true
-          emulator-options: -no-window -gpu software -feature -Vulkan -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
           script: bash "$SQ256_PACKAGE_DIR/SQ256_ANDROID15_TEST.sh" "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.253_BASE.apk" "$RUNNER_TEMP/sq256-release/SurveyQuant_v1.0.256_FREE_ANDROID.apk" "$RUNNER_TEMP/sq256-release/android15"
+
+      - name: Capture Android emulator boot diagnostics on failure
+        if: failure() && steps.android15-emulator.outcome == 'failure'
+        shell: bash
+        run: |
+          set +e
+          D="$RUNNER_TEMP/sq256-release/android15-diagnostics"
+          mkdir -p "$D"
+          date -u > "$D/captured-at-utc.txt"
+          ls -l /dev/kvm > "$D/kvm-device.txt" 2>&1
+          id > "$D/runner-user.txt" 2>&1
+          getent group kvm >> "$D/runner-user.txt" 2>&1
+          test -r /dev/kvm && echo readable=yes >> "$D/kvm-device.txt" || echo readable=no >> "$D/kvm-device.txt"
+          test -w /dev/kvm && echo writable=yes >> "$D/kvm-device.txt" || echo writable=no >> "$D/kvm-device.txt"
+          adb devices -l > "$D/adb-devices.txt" 2>&1
+          ps auxww | grep -E '[e]mulator|[q]emu-system' > "$D/emulator-processes.txt" 2>&1
+          find "$HOME/.android/avd" -maxdepth 3 -type f \( -name '*.log' -o -name 'config.ini' \) -print -exec sh -c 'echo "--- $1"; tail -n 250 "$1"' _ {} \; > "$D/avd-logs-and-config.txt" 2>&1
+          echo 'Android emulator boot diagnostics captured.'
 
       - name: Final V256 acceptance gates
         shell: bash
@@ -285,6 +322,7 @@ jobs:
             ${{ runner.temp }}/sq256-release/v253-badging.txt
             ${{ runner.temp }}/sq256-release/v256-badging.txt
             ${{ runner.temp }}/sq256-release/android15/**
+            ${{ runner.temp }}/sq256-release/android15-diagnostics/**
           if-no-files-found: warn
           retention-days: 30
 
