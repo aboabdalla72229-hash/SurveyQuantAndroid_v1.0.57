@@ -116,6 +116,9 @@ jobs:
           echo "$V253_APK_SHA256  $BASE" | sha256sum -c -
           SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
           "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/sq256-build/v253-badging.txt"
+          "$SDK_BUILD/aapt" dump permissions "$BASE" > "$RUNNER_TEMP/sq256-build/v253-permissions.txt"
+          grep -Fq 'android.permission.CAMERA' "$RUNNER_TEMP/sq256-build/v253-permissions.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS' "$RUNNER_TEMP/sq256-build/v253-permissions.txt"
           grep -Eq "versionCode='253'.*versionName='1\\.0\\.253'" "$RUNNER_TEMP/sq256-build/v253-badging.txt"
           grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq256-build/v253-badging.txt"
           grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq256-build/v253-badging.txt"
@@ -139,8 +142,11 @@ jobs:
           bash -n SQ256_ANDROID15_TEST.sh
           grep -Fq 'am start -W -n' SQ256_ANDROID15_TEST.sh
           grep -Fq 'pidof "$PACKAGE"' SQ256_ANDROID15_TEST.sh
+          grep -Fq 'pm grant --user 0 "$PACKAGE" "$permission"' SQ256_ANDROID15_TEST.sh
+          grep -Fq 'runtime-permissions-${prefix}.txt' SQ256_ANDROID15_TEST.sh
           grep -Fq 'SQ256_API35=PASS PID=' SQ256_ANDROID15_TEST.sh
           python3 SQ256_ANDROID15_TEST_REGRESSION.py SQ256_ANDROID15_TEST.sh | tee "$RUNNER_TEMP/sq256-release/android15-script-regression.log"
+          grep -q 'pre-grant CAMERA/POST_NOTIFICATIONS' "$RUNNER_TEMP/sq256-release/android15-script-regression.log"
           python3 SQ255_PATCH_HTML.py --base-patcher "$SQ256_PACKAGE_DIR/SQ254_PATCH_HTML.py" --base-html "$RUNNER_TEMP/sq256-build/index-v253.html" --output-html "$RUNNER_TEMP/sq256-build/index-v255.html"
           python3 SQ255_PROJECTION_SCREEN.py --html "$RUNNER_TEMP/sq256-build/index-v255.html" --output "$RUNNER_TEMP/sq256-build/index-v255-projection.html"
           python3 SQ256_PATCH_HTML.py --html "$RUNNER_TEMP/sq256-build/index-v255-projection.html" --output "$RUNNER_TEMP/sq256-build/index-v256.html"
@@ -220,6 +226,9 @@ jobs:
           NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
           test "$NEW_CERT" = "$BASE_CERT"
           "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq256-release/v256-badging.txt"
+          "$SDK_BUILD/aapt" dump permissions "$FINAL" > "$RUNNER_TEMP/sq256-release/v256-permissions.txt"
+          grep -Fq 'android.permission.CAMERA' "$RUNNER_TEMP/sq256-release/v256-permissions.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS' "$RUNNER_TEMP/sq256-release/v256-permissions.txt"
           grep -Eq "versionCode='256'.*versionName='1\\.0\\.256'" "$RUNNER_TEMP/sq256-release/v256-badging.txt"
           grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq256-release/v256-badging.txt"
           grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq256-release/v256-badging.txt"
@@ -307,6 +316,8 @@ jobs:
           grep -q '"result": "PASS"' "$R/job-jop-parser-regression.log"
           grep -q 'PASS: Project 7 board preview' "$R/projection-screen-regression.log"
           grep -q 'PASS: Android 15 shell-test regression' "$R/android15-script-regression.log"
+          grep -Fq 'android.permission.CAMERA' "$RUNNER_TEMP/sq256-build/v253-permissions.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS' "$RUNNER_TEMP/sq256-build/v253-permissions.txt"
           grep -q '"total": 100' "$R/browser-command-regression.log"
           grep -q '"page_errors": \[\]' "$R/browser-command-regression.log"
           grep -q '"result": "PASS"' "$R/preservation-check.log"
@@ -316,7 +327,9 @@ jobs:
           grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$R/apk-signature-verification.txt"
           grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$R/apk-signature-verification.txt"
           grep -Eq "versionCode='256'.*versionName='1\\.0\\.256'" "$R/v256-badging.txt"
-          echo 'ACCEPTED: V256 JOB/JOP order, independent TIN surfaces, cut/fill, per-surface Properties, preview/CAD zoom, LINE/LWPOLYLINE, TXT/XLSX, preserved APK payload, signer and Android 15 update/launch passed.'
+          grep -Fq 'android.permission.CAMERA' "$R/v256-permissions.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS' "$R/v256-permissions.txt"
+          echo 'ACCEPTED: V256 JOB/JOP order, independent TIN surfaces, cut/fill, per-surface Properties, preview/CAD zoom, LINE/LWPOLYLINE, TXT/XLSX, preserved APK payload, signer, pre-granted runtime permissions and Android 15 update/launch passed.'
 
       - name: Upload tested V256 APK and logs
         if: always()
@@ -339,7 +352,11 @@ jobs:
             ${{ runner.temp }}/sq256-release/android15-script-regression.log
             ${{ runner.temp }}/sq256-release/apk-signature-verification.txt
             ${{ runner.temp }}/sq256-release/v253-badging.txt
+            ${{ runner.temp }}/sq256-build/v253-permissions.txt
+            ${{ runner.temp }}/sq256-release/v256-permissions.txt
             ${{ runner.temp }}/sq256-release/v256-badging.txt
+            ${{ runner.temp }}/sq256-release/android15/runtime-permissions-v253.txt
+            ${{ runner.temp }}/sq256-release/android15/runtime-permissions-v256.txt
             ${{ runner.temp }}/sq256-release/android15/**
             ${{ runner.temp }}/sq256-release/android15-diagnostics/**
           if-no-files-found: warn
