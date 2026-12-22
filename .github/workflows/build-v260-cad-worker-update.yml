@@ -244,6 +244,162 @@ jobs:
           adb devices -l
           echo 'PASS: KVM and ADB ready.'
 
+      - name: Prepare robust Android 15 in-place upgrade test
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/SQ260_ANDROID15_TEST_FIXED.sh" <<'SQ260_TEST_SCRIPT'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          
+          OLD_APK="${1:?missing V230 APK}"
+          BASE_APK="${2:?missing V259 APK}"
+          NEW_APK="${3:?missing V260 APK}"
+          OUT="${4:?missing diagnostics directory}"
+          PKG="com.surveyquant.app"
+          DATA_DIR="/sdcard/Android/data/${PKG}/files"
+          SENTINEL="${DATA_DIR}/.sq260_upgrade_preservation_test"
+          TOKEN="SQ260_DATA_PRESERVED_20261222"
+          START_WAIT_SECONDS="${SQ260_START_WAIT_SECONDS:-45}"
+          STABILITY_WAIT_SECONDS="${SQ260_STABILITY_WAIT_SECONDS:-2}"
+          AM_START_TIMEOUT_SECONDS="${SQ260_AM_START_TIMEOUT_SECONDS:-75}"
+          
+          mkdir -p "$OUT"
+          for f in "$OLD_APK" "$BASE_APK" "$NEW_APK"; do
+            test -s "$f" || { echo "ERROR: required APK is missing or empty: $f" >&2; exit 2; }
+          done
+          
+          adb wait-for-device
+          adb shell getprop sys.boot_completed | tr -d '\r' | grep -qx '1' || {
+            echo 'FAIL: Android 15 emulator has not completed boot.' >&2
+            exit 1
+          }
+          
+          capture_diagnostics() {
+            local label="$1"
+            {
+              echo "=== label=$label ==="
+              echo '--- package list ---'
+              adb shell pm list packages --show-versioncode "$PKG" 2>&1 || true
+              echo '--- package path ---'
+              adb shell pm path "$PKG" 2>&1 || true
+              echo '--- launcher resolution ---'
+              adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PKG" 2>&1 || true
+              echo '--- pid ---'
+              adb shell pidof "$PKG" 2>&1 || true
+              echo '--- package dump ---'
+              adb shell dumpsys package "$PKG" 2>&1 || true
+              echo '--- activity dump ---'
+              adb shell dumpsys activity activities 2>&1 || true
+              echo '--- process list ---'
+              adb shell ps -A 2>&1 | grep -F "$PKG" || true
+              echo '--- sentinel ---'
+              adb shell "cat '$SENTINEL'" 2>&1 || true
+            } > "$OUT/diagnostic-${label}.txt" 2>&1 || true
+            adb logcat -d -v threadtime -t 5000 > "$OUT/logcat-${label}-failure.txt" 2>&1 || true
+          }
+          
+          fail() {
+            local label="$1" message="$2"
+            capture_diagnostics "$label"
+            echo "FAIL: $message" >&2
+            exit 1
+          }
+          
+          installed_version_line() {
+            adb shell pm list packages --show-versioncode "$PKG" 2>/dev/null | tr -d '\r' | grep -F "package:${PKG} " | head -n 1 || true
+          }
+          
+          assert_version() {
+            local expected="$1" label="$2" info
+            info="$(installed_version_line)"
+            if [[ -z "$info" ]] || ! grep -Eq "versionCode[=: ]+${expected}([[:space:]]|$)" <<< "$info"; then
+              fail "$label" "installed package version mismatch: expected=${expected}; actual=${info:-NOT_INSTALLED}"
+            fi
+            local package_path
+            package_path="$(adb shell pm path "$PKG" 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+            [[ "$package_path" == package:* ]] || fail "$label" "Package Manager returned no installed APK path for ${PKG}"
+          }
+          
+          resolve_launcher() {
+            local label="$1" output component
+            output="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PKG" 2>&1 | tr -d '\r' || true)"
+            printf '%s\n' "$output" > "$OUT/resolve-${label}.txt"
+            component="$(printf '%s\n' "$output" | awk -v prefix="${PKG}/" 'index($0,prefix)==1 {found=$0} END {print found}')"
+            [[ -n "$component" ]] || fail "$label" "No MAIN/LAUNCHER activity resolves for ${PKG}: ${output:-EMPTY}"
+            printf '%s' "$component"
+          }
+          
+          launch_and_verify() {
+            local expected="$1" label="$2" component launch_output pid first_pid
+            assert_version "$expected" "$label"
+            component="$(resolve_launcher "$label")"
+          
+            adb logcat -c >/dev/null 2>&1 || true
+            adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
+            if ! timeout "${AM_START_TIMEOUT_SECONDS}s" adb shell am start -W -n "$component" > "$OUT/launch-${label}.txt" 2>&1; then
+              fail "$label" "Android could not start ${component}; see launch-${label}.txt and diagnostics."
+            fi
+            launch_output="$(cat "$OUT/launch-${label}.txt")"
+            grep -Eq '^Status: ok([[:space:]]|$)' <<< "$launch_output" || fail "$label" "ActivityManager did not confirm successful launch of ${component}. Output: ${launch_output}"
+          
+            pid=''
+            for _ in $(seq 1 "$START_WAIT_SECONDS"); do
+              pid="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+              [[ -n "$pid" ]] && break
+              sleep 1
+            done
+            [[ -n "$pid" ]] || fail "$label" "version ${expected} installed, but application process did not start after explicit launcher activity start (${component})."
+          
+            first_pid="$pid"
+            sleep "$STABILITY_WAIT_SECONDS"
+            pid="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+            [[ -n "$pid" ]] || fail "$label" "version ${expected} process exited immediately after launch (initial PID ${first_pid})."
+          
+            adb logcat -d -v threadtime > "$OUT/logcat-${label}.txt" 2>&1 || true
+            if grep -q 'FATAL EXCEPTION' "$OUT/logcat-${label}.txt"; then
+              fail "$label" "fatal Android exception occurred while starting version ${expected}."
+            fi
+            printf '%s\n' "$component" > "$OUT/component-${label}.txt"
+            printf 'SQ260_API35=PASS PID=%s VERSION=%s\n' "$pid" "$expected" | tee "$OUT/status-${label}.txt"
+          }
+          
+          check_sentinel() {
+            local label="$1" actual
+            actual="$(adb shell "cat '$SENTINEL'" 2>/dev/null | tr -d '\r' || true)"
+            [[ "$actual" == "$TOKEN" ]] || fail "$label" "app-scoped external data sentinel was lost during update to ${label}."
+          }
+          
+          install_and_launch() {
+            local apk="$1" expected="$2" label="$3"
+            adb install -r "$apk" 2>&1 | tee "$OUT/install-${label}.txt"
+            grep -q 'Success' "$OUT/install-${label}.txt" || fail "$label" "adb install -r did not report Success for version ${expected}."
+            launch_and_verify "$expected" "$label"
+          }
+          
+          # Fresh baseline: install V230 and prove that it can be launched.
+          install_and_launch "$OLD_APK" 230 v230
+          
+          # Create one app-scoped external-data marker, then verify it survives both upgrades.
+          adb shell "mkdir -p '$DATA_DIR' && printf '%s' '$TOKEN' > '$SENTINEL' && sync" || fail v230 'could not create app-scoped external data preservation sentinel.'
+          check_sentinel v230
+          printf 'PASS: app-scoped external data sentinel created under %s\n' "$DATA_DIR" > "$OUT/data-preservation.txt"
+          
+          # Update over the installed app. Do not uninstall or clear package data.
+          install_and_launch "$BASE_APK" 259 v259
+          check_sentinel v259
+          printf 'PASS: V230 installed, updated in place to V259\n' > "$OUT/update-v230-v259.txt"
+          
+          install_and_launch "$NEW_APK" 260 v260
+          check_sentinel v260
+          printf 'PASS: app-scoped external data sentinel survived V230' > "$OUT/data-preservation.txt"
+          printf '→V259→V260\n' >> "$OUT/data-preservation.txt"
+          printf 'PASS: V230 installed, updated in place to V259 then V260\n' | tee "$OUT/test-result.txt"
+          SQ260_TEST_SCRIPT
+          chmod +x "$RUNNER_TEMP/SQ260_ANDROID15_TEST_FIXED.sh"
+          bash -n "$RUNNER_TEMP/SQ260_ANDROID15_TEST_FIXED.sh"
+          echo 'PASS: explicit Android 15 launcher, version, process and data-preservation test prepared.'
+
       - name: Install V230 then update V230 to V259 to V260 on Android 15 API 35
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -259,7 +415,7 @@ jobs:
           disable-linux-hw-accel: false
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
-          script: bash "$GITHUB_WORKSPACE/SQ260_ANDROID15_TEST.sh" "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.230_OLD.apk" "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.259_BASE.apk" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/android15"
+          script: bash "$RUNNER_TEMP/SQ260_ANDROID15_TEST_FIXED.sh" "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.230_OLD.apk" "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.259_BASE.apk" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/android15"
 
       - name: Upload V260 diagnostics
         if: always()
