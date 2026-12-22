@@ -143,7 +143,7 @@ jobs:
           cp "$RUNNER_TEMP/sq259-build/earthworks-v259.js" ./earthworks-v259.js
           node SQ259_EARTHWORKS_TEST.js | tee "$RUNNER_TEMP/sq259-release/earthworks-regression.log"
           grep -q '"result":"PASS"' "$RUNNER_TEMP/sq259-release/earthworks-regression.log"
-          grep -q 'PASS: V259 HTML UI controls' "$RUNNER_TEMP/sq259-release/html-integration.log"
+          grep -q '^PASS: V259 update/version and CAD loading integration gates$' "$RUNNER_TEMP/sq259-release/html-integration.log"
           grep -q 'PASS: installed=1000259 latest=1000259' "$RUNNER_TEMP/sq259-release/update-version-regression.log"
           cp README_V259_AR.md "$RUNNER_TEMP/sq259-release/README_V259_AR.md"
 
@@ -261,7 +261,7 @@ jobs:
           test -s "$R/SHA256SUMS.txt"
           grep -q '"result": "PASS"' "$R/SQ259_PATCH_REPORT.json"
           grep -q '"result": "PASS"' "$R/apk-preservation-regression.log"
-          grep -q 'PASS: V259 HTML UI controls' "$R/html-integration.log"
+          grep -q '^PASS: V259 update/version and CAD loading integration gates$' "$R/html-integration.log"
           grep -q 'PASS: installed=1000259 latest=1000259' "$R/update-version-regression.log"
           grep -q '"result":"PASS"' "$R/earthworks-regression.log"
           grep -q 'Verified using v1 scheme (JAR signing): true' "$R/apk-signature-verification.txt"
