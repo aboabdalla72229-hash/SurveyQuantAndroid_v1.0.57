@@ -1,0 +1,326 @@
+name: Build SurveyQuant v1.0.256 - JOB Axis, Volume Properties and CAD Tools
+run-name: SurveyQuant V256 - JOB/JOP parsing, surface properties, CAD Line/Polyline and Zoom
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SurveyQuant_V256_JOB_AXIS_CAD_TOOLS_FIX_PACKAGE.zip"
+      - ".github/workflows/build-v256-job-axis-cad-tools.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v256-job-axis-cad-tools-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+      V253_RUN_ID: "50754890378"
+      V253_APK_SHA256: "fab7478bc191db647ed55068bcd2c60c4fef327014888e8d0d0ca7dafa649cf9"
+      RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify and stage V256 source package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V256_JOB_AXIS_CAD_TOOLS_FIX_PACKAGE.zip"
+          test -s "$PACKAGE"
+          unzip -tq "$PACKAGE"
+          SRC="$RUNNER_TEMP/sq256-source-package"
+          WORK="$RUNNER_TEMP/sq256-package"
+          rm -rf "$SRC" "$WORK"
+          mkdir -p "$SRC"
+          unzip -q "$PACKAGE" -d "$SRC"
+          required=(
+            SQ254_PATCH_HTML.py SQ255_PATCH_HTML.py SQ255_PROJECTION_SCREEN.py
+            SQ255_PROJECTION_SCREEN_TEST.py SQ255_VALIDATE_HTML_SCRIPTS.py
+            SQ255_EXTRACT_MODULE.py SQ256_PATCH_HTML.py SQ256_PATCH_APK.py
+            SQ256_VERIFY_APK_PRESERVATION.py SQ256_HTML_INTEGRATION_TEST.py
+            SQ256_EXTRACT_MODULE.py SQ256_EARTHWORKS_TEST.js SQ256_JOB88_PARSER_TEST.js
+            SQ256_MAKE_HARNESS.py SQ256_BROWSER_TEST.py SQ256_PROJECTION_SCREEN_TEST.py
+            SQ256_ANDROID15_TEST.sh README_V256_AR.md
+          )
+          for f in "${required[@]}"; do
+            test -s "$SRC/$f" || { echo "ERROR: missing package member $f"; exit 1; }
+          done
+          grep -Fq 'CURRENT_VERSION_CODE = 1000256' "$SRC/SQ256_PATCH_HTML.py"
+          grep -Fq 'TARGET_VERSION=256' "$SRC/SQ256_PATCH_APK.py"
+          grep -Fq "versionCode=256" "$SRC/SQ256_ANDROID15_TEST.sh"
+          grep -Fq 'SurveyQuantEarthworksV256' "$SRC/SQ256_PATCH_APK.py"
+          cp -a "$SRC" "$WORK"
+          echo "SQ256_PACKAGE_DIR=$WORK" >> "$GITHUB_ENV"
+          echo 'PASS: package inventory, ZIP CRC, V256 version markers and Android test script verified.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK API 35 build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          { echo "ANDROID_HOME=$SDK_ROOT"; echo "ANDROID_SDK_ROOT=$SDK_ROOT"; } >> "$GITHUB_ENV"
+          { echo "$SDK_ROOT/platform-tools"; echo "$SDK_ROOT/build-tools/35.0.0"; } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download the exact accepted V253 baseline artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.253-EARTHWORKS-VOLUME-COMPARISON
+          repository: ${{ github.repository }}
+          run-id: "50754890378"
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq256-v253-base
+
+      - name: Verify V253 APK identity, checksum, package and signing certificate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/sq256-build" "$RUNNER_TEMP/sq256-release"
+          BASE="$(find "$RUNNER_TEMP/sq256-v253-base" -type f -name 'SurveyQuant_v1.0.253_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE"
+          echo "$V253_APK_SHA256  $BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/sq256-build/v253-badging.txt"
+          grep -Eq "versionCode='253'.*versionName='1\\.0\\.253'" "$RUNNER_TEMP/sq256-build/v253-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq256-build/v253-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq256-build/v253-badging.txt"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE" > "$RUNNER_TEMP/sq256-build/v253-signature.txt" 2>&1
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$BASE_CERT" = "$RELEASE_CERT_SHA256"
+          cp "$BASE" "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.253_BASE.apk"
+          unzip -p "$BASE" assets/index.html > "$RUNNER_TEMP/sq256-build/index-v253.html"
+          unzip -p "$BASE" assets/xlsx.full.min.js > "$RUNNER_TEMP/sq256-build/xlsx.full.min.js"
+          test -s "$RUNNER_TEMP/sq256-build/index-v253.html"
+          test -s "$RUNNER_TEMP/sq256-build/xlsx.full.min.js"
+          echo "BASE_CERT=$BASE_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: the accepted V253 baseline and existing release signer are verified.'
+
+      - name: Build V256 HTML from V253 baseline and execute parser, CAD and volume tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SQ256_PACKAGE_DIR"
+          python3 -m py_compile SQ254_PATCH_HTML.py SQ255_PATCH_HTML.py SQ255_PROJECTION_SCREEN.py SQ256_PATCH_HTML.py SQ256_PATCH_APK.py SQ256_VERIFY_APK_PRESERVATION.py SQ256_HTML_INTEGRATION_TEST.py SQ256_EXTRACT_MODULE.py SQ256_MAKE_HARNESS.py SQ256_BROWSER_TEST.py SQ256_PROJECTION_SCREEN_TEST.py
+          bash -n SQ256_ANDROID15_TEST.sh
+          python3 SQ255_PATCH_HTML.py --base-patcher "$SQ256_PACKAGE_DIR/SQ254_PATCH_HTML.py" --base-html "$RUNNER_TEMP/sq256-build/index-v253.html" --output-html "$RUNNER_TEMP/sq256-build/index-v255.html"
+          python3 SQ255_PROJECTION_SCREEN.py --html "$RUNNER_TEMP/sq256-build/index-v255.html" --output "$RUNNER_TEMP/sq256-build/index-v255-projection.html"
+          python3 SQ256_PATCH_HTML.py --html "$RUNNER_TEMP/sq256-build/index-v255-projection.html" --output "$RUNNER_TEMP/sq256-build/index-v256.html"
+          python3 SQ256_HTML_INTEGRATION_TEST.py "$RUNNER_TEMP/sq256-build/index-v256.html" | tee "$RUNNER_TEMP/sq256-release/html-integration.log"
+          python3 SQ255_VALIDATE_HTML_SCRIPTS.py "$RUNNER_TEMP/sq256-build/index-v256.html" | tee "$RUNNER_TEMP/sq256-release/inline-script-syntax.log"
+          python3 SQ256_EXTRACT_MODULE.py "$RUNNER_TEMP/sq256-build/index-v256.html" "$RUNNER_TEMP/sq256-build/SQ256_EARTHWORKS.js"
+          cp SQ256_EARTHWORKS_TEST.js SQ256_JOB88_PARSER_TEST.js "$RUNNER_TEMP/sq256-build/"
+          cp README_V256_AR.md "$RUNNER_TEMP/sq256-release/README_V256_AR.md"
+          cd "$RUNNER_TEMP/sq256-build"
+          node --check SQ256_EARTHWORKS.js
+          node SQ256_EARTHWORKS_TEST.js | tee "$RUNNER_TEMP/sq256-release/earthworks-regression.log"
+          grep -q 'PASS: independent Surface 0/Surface 1 TIN creation' "$RUNNER_TEMP/sq256-release/earthworks-regression.log"
+          node SQ256_JOB88_PARSER_TEST.js | tee "$RUNNER_TEMP/sq256-release/job-jop-parser-regression.log"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq256-release/job-jop-parser-regression.log"
+
+      - name: Install Chromium browser test dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m pip install --disable-pip-version-check 'playwright==1.56.0'
+          python3 -m playwright install --with-deps chromium
+
+      - name: Test V256 Project 7 CAD screen, Line, Polyline, properties and huge zoom
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SQ256_PACKAGE_DIR"
+          python3 SQ256_PROJECTION_SCREEN_TEST.py --html "$RUNNER_TEMP/sq256-build/index-v256.html" | tee "$RUNNER_TEMP/sq256-release/projection-screen-regression.log"
+          grep -q 'PASS: Project 7 board preview' "$RUNNER_TEMP/sq256-release/projection-screen-regression.log"
+
+      - name: Test Surface 0 and Surface 1, preview zoom, per-surface Properties, TXT and Excel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SQ256_PACKAGE_DIR"
+          python3 SQ256_MAKE_HARNESS.py "$RUNNER_TEMP/sq256-build/index-v256.html" "$RUNNER_TEMP/sq256-build/sq256-harness.html"
+          python3 SQ256_BROWSER_TEST.py "$RUNNER_TEMP/sq256-build/sq256-harness.html" "$RUNNER_TEMP/sq256-build/xlsx.full.min.js" | tee "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+          grep -q '"base_button_created_only_base"' "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+          grep -q '"second_button_preserved_both_surfaces"' "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+          grep -q '"total": 100' "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+          grep -q '"sq256BasePointSymbol": "star"' "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+          grep -q 'SurveyQuant_Surface0_Surface1_Volume.xlsx' "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+          grep -q 'SurveyQuant_Surface0_Surface1_Volume.txt' "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+          grep -q '"alerts": \[\]' "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+          grep -q '"page_errors": \[\]' "$RUNNER_TEMP/sq256-release/browser-command-regression.log"
+
+      - name: Patch the existing V253 APK and prove unrelated app files are unchanged
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SQ256_PACKAGE_DIR"
+          python3 SQ256_PATCH_APK.py --base-apk "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.253_BASE.apk" --index-html "$RUNNER_TEMP/sq256-build/index-v256.html" --output-apk "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.256_UNSIGNED.apk" --report "$RUNNER_TEMP/sq256-release/SQ256_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq256-release/patch-report.log"
+          python3 SQ256_VERIFY_APK_PRESERVATION.py "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.253_BASE.apk" "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.256_UNSIGNED.apk" | tee "$RUNNER_TEMP/sq256-release/preservation-check.log"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq256-release/preservation-check.log"
+          unzip -tq "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.256_UNSIGNED.apk"
+
+      - name: Align, sign and verify V256 with the current release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.256_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq256-release/SurveyQuant_v1.0.256_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.256_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$FINAL" "$ALIGNED"
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RUNNER_TEMP/sq256-release/apk-signature-verification.txt" 2>&1
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RUNNER_TEMP/sq256-release/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/sq256-release/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/sq256-release/apk-signature-verification.txt"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$NEW_CERT" = "$BASE_CERT"
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq256-release/v256-badging.txt"
+          grep -Eq "versionCode='256'.*versionName='1\\.0\\.256'" "$RUNNER_TEMP/sq256-release/v256-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq256-release/v256-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq256-release/v256-badging.txt"
+          unzip -tq "$FINAL"
+          (cd "$RUNNER_TEMP/sq256-release" && sha256sum SurveyQuant_v1.0.256_FREE_ANDROID.apk > SHA256SUMS.txt)
+          rm -f "$ALIGNED" "$STORE"
+          echo 'PASS: V256 APK version, Android minimum version, package id and original signer verified.'
+
+      - name: Install V253 and update to V256 on Android 15 API 35
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          heap-size: 512M
+          emulator-boot-timeout: 480
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu software -feature -Vulkan -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          script: bash "$SQ256_PACKAGE_DIR/SQ256_ANDROID15_TEST.sh" "$RUNNER_TEMP/sq256-build/SurveyQuant_v1.0.253_BASE.apk" "$RUNNER_TEMP/sq256-release/SurveyQuant_v1.0.256_FREE_ANDROID.apk" "$RUNNER_TEMP/sq256-release/android15"
+
+      - name: Final V256 acceptance gates
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          R="$RUNNER_TEMP/sq256-release"
+          test -s "$R/SurveyQuant_v1.0.256_FREE_ANDROID.apk"
+          test -s "$R/SHA256SUMS.txt"
+          grep -q 'PASS: V256' "$R/html-integration.log"
+          grep -q 'PASS: Node syntax verified' "$R/inline-script-syntax.log"
+          grep -q 'PASS: independent Surface 0/Surface 1 TIN creation' "$R/earthworks-regression.log"
+          grep -q '"result": "PASS"' "$R/job-jop-parser-regression.log"
+          grep -q 'PASS: Project 7 board preview' "$R/projection-screen-regression.log"
+          grep -q '"total": 100' "$R/browser-command-regression.log"
+          grep -q '"page_errors": \[\]' "$R/browser-command-regression.log"
+          grep -q '"result": "PASS"' "$R/preservation-check.log"
+          grep -Eq '^SQ256_API35=PASS PID=[0-9]+ VERSION=256$' "$R/android15/emulator-status.txt"
+          if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v256.txt"; then echo 'FATAL EXCEPTION in Android logcat'; exit 1; fi
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$R/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$R/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$R/apk-signature-verification.txt"
+          grep -Eq "versionCode='256'.*versionName='1\\.0\\.256'" "$R/v256-badging.txt"
+          echo 'ACCEPTED: V256 JOB/JOP order, independent TIN surfaces, cut/fill, per-surface Properties, preview/CAD zoom, LINE/LWPOLYLINE, TXT/XLSX, preserved APK payload, signer and Android 15 update/launch passed.'
+
+      - name: Upload tested V256 APK and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.256-JOB-SURFACE-CAD-FIX
+          path: |
+            ${{ runner.temp }}/sq256-release/SurveyQuant_v1.0.256_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq256-release/README_V256_AR.md
+            ${{ runner.temp }}/sq256-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq256-release/SQ256_PATCH_REPORT.json
+            ${{ runner.temp }}/sq256-release/patch-report.log
+            ${{ runner.temp }}/sq256-release/preservation-check.log
+            ${{ runner.temp }}/sq256-release/html-integration.log
+            ${{ runner.temp }}/sq256-release/inline-script-syntax.log
+            ${{ runner.temp }}/sq256-release/earthworks-regression.log
+            ${{ runner.temp }}/sq256-release/job-jop-parser-regression.log
+            ${{ runner.temp }}/sq256-release/browser-command-regression.log
+            ${{ runner.temp }}/sq256-release/projection-screen-regression.log
+            ${{ runner.temp }}/sq256-release/apk-signature-verification.txt
+            ${{ runner.temp }}/sq256-release/v253-badging.txt
+            ${{ runner.temp }}/sq256-release/v256-badging.txt
+            ${{ runner.temp }}/sq256-release/android15/**
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Check immutable V256 release tag
+        id: release-check
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          JSON="$RUNNER_TEMP/v256-existing-release.json"
+          CODE="$(curl --silent --show-error --output "$JSON" --write-out '%{http_code}' --header 'Accept: application/vnd.github+json' --header "Authorization: Bearer $GH_TOKEN" --header 'X-GitHub-Api-Version: 2022-11-28' "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v1.0.256")"
+          if [[ "$CODE" == '404' ]]; then echo 'exists=false' >> "$GITHUB_OUTPUT"; echo 'PASS: V256 tag is free.'
+          elif [[ "$CODE" == '200' ]]; then
+            URL="$(jq -er '.assets[] | select(.name == "SurveyQuant_v1.0.256_FREE_ANDROID.apk") | .browser_download_url' "$JSON" | head -n 1)"
+            EXISTING="$RUNNER_TEMP/v256-existing.apk"
+            curl --fail --silent --show-error --location "$URL" --output "$EXISTING"
+            BUILT_SHA="$(sha256sum "$RUNNER_TEMP/sq256-release/SurveyQuant_v1.0.256_FREE_ANDROID.apk" | awk '{print $1}')"
+            RELEASED_SHA="$(sha256sum "$EXISTING" | awk '{print $1}')"
+            test "$BUILT_SHA" = "$RELEASED_SHA" || { echo 'ERROR: immutable V256 tag exists with a different APK.'; exit 1; }
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          else echo "ERROR: release lookup HTTP $CODE"; cat "$JSON"; exit 1; fi
+
+      - name: Publish V256 release
+        if: success() && steps.release-check.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.256
+          name: SurveyQuant v1.0.256 - JOB/JOP + CAD Properties + Line/Polyline
+          body_path: ${{ runner.temp }}/sq256-release/README_V256_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/sq256-release/SurveyQuant_v1.0.256_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq256-package/README_V256_AR.md
+            ${{ runner.temp }}/sq256-release/SHA256SUMS.txt
