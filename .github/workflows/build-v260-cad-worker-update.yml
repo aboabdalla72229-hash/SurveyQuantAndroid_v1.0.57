@@ -73,6 +73,7 @@ jobs:
           APK="$1"
           OUT="$2"
           LABEL="$3"
+          MENU_CHECK="${4:-0}"
           PKG='com.surveyquant.app'
           EXPECTED_VERSION='260'
           mkdir -p "$OUT"
@@ -155,13 +156,15 @@ jobs:
           adb logcat -d -v threadtime > "$OUT/logcat.txt" 2>&1 || true
           grep -q 'FATAL EXCEPTION' "$OUT/logcat.txt" && fail 'fatal Android exception during startup'
           
-          # Verify that the WebView renders the home menu and that a real project tap
-          # executes the page's JavaScript onclick handler.
-          sleep 5
-          timeout 25s adb shell uiautomator dump /sdcard/sq260-home.xml > "$OUT/home-dump.txt" 2>&1 || fail 'home accessibility dump failed'
-          adb pull /sdcard/sq260-home.xml "$OUT/home.xml" >/dev/null 2>&1 || fail 'home accessibility tree pull failed'
-          grep -Eq 'حساب الكميات|LEVEL BY LAYER|مكتب فني مساحة' "$OUT/home.xml" || fail 'SurveyQuant home menu did not render in WebView'
-          BUTTON_CENTER="$(python3 - "$OUT/home.xml" <<'PY'
+          # Project navigation is checked on API28, where UiAutomation is available.
+          # Other API levels still verify successful install, launch and stable process.
+          MENU_RESULT='SKIPPED'
+          if [[ "$MENU_CHECK" == '1' ]]; then
+            sleep 5
+            timeout 25s adb shell uiautomator dump /sdcard/sq260-home.xml > "$OUT/home-dump.txt" 2>&1 || fail 'home accessibility dump failed'
+            adb pull /sdcard/sq260-home.xml "$OUT/home.xml" >/dev/null 2>&1 || fail 'home accessibility tree pull failed'
+            grep -Eq 'حساب الكميات|LEVEL BY LAYER|مكتب فني مساحة' "$OUT/home.xml" || fail 'SurveyQuant home menu did not render in WebView'
+            BUTTON_CENTER="$(python3 - "$OUT/home.xml" <<'PY'
           import re,sys,xml.etree.ElementTree as ET
           root=ET.parse(sys.argv[1]).getroot()
           for node in root.iter():
@@ -170,22 +173,25 @@ jobs:
                   m=re.search(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',node.attrib.get('bounds',''))
                   if m:
                       x1,y1,x2,y2=map(int,m.groups())
-                      print((x1+x2)//2,(y1+y2)//2)
+                      print(f'{(x1+x2)//2} {(y1+y2)//2}')
                       break
           PY
-          )"
-          [[ -n "$BUTTON_CENTER" ]] || fail 'quantity menu button has no accessible screen bounds'
-          read -r TAP_X TAP_Y <<< "$BUTTON_CENTER"
-          adb shell input tap "$TAP_X" "$TAP_Y" >/dev/null 2>&1 || fail 'could not tap quantity menu button'
-          sleep 2
-          timeout 20s adb shell uiautomator dump /sdcard/sq260-project.xml > "$OUT/project-dump.txt" 2>&1 || fail 'quantity project accessibility dump failed'
-          adb pull /sdcard/sq260-project.xml "$OUT/project.xml" >/dev/null 2>&1 || fail 'quantity project UI tree pull failed'
-          grep -Eq 'ملف لوحة التصميم|الرفع المساحي الحالي|مقارنة طبقة الأساس' "$OUT/project.xml" || fail 'tapping quantity menu did not open project 1'
+            )"
+            [[ -n "$BUTTON_CENTER" ]] || fail 'quantity menu button has no accessible screen bounds'
+            read -r TAP_X TAP_Y <<< "$BUTTON_CENTER"
+            [[ "$TAP_X" =~ ^[0-9]+$ && "$TAP_Y" =~ ^[0-9]+$ ]] || fail "invalid quantity menu coordinates: $BUTTON_CENTER"
+            adb shell input tap "$TAP_X" "$TAP_Y" >/dev/null 2>&1 || fail 'could not tap quantity menu button'
+            sleep 3
+            timeout 20s adb shell uiautomator dump /sdcard/sq260-project.xml > "$OUT/project-dump.txt" 2>&1 || fail 'quantity project accessibility dump failed'
+            adb pull /sdcard/sq260-project.xml "$OUT/project.xml" >/dev/null 2>&1 || fail 'quantity project UI tree pull failed'
+            grep -Eq 'ملف لوحة التصميم|الرفع المساحي الحالي|مقارنة طبقة الأساس' "$OUT/project.xml" || fail 'tapping quantity menu did not open project 1'
+            MENU_RESULT='PASS'
+          fi
           
           adb shell dumpsys webviewupdate > "$OUT/webview-provider.txt" 2>&1 || true
           WEBVIEW="$(grep -Eo 'version=[0-9]+\.[0-9]+[^ ]*' "$OUT/webview-provider.txt" | head -n 1 || true)"
           WEBVIEW="${WEBVIEW:-provider-reported}"
-          printf 'SQ260_COMPAT_API%s=PASS PID=%s VERSION=%s WEBVIEW=%s UI=PASS MENU_CLICK=PASS\n' "$SDK" "$PID_AFTER" "$EXPECTED_VERSION" "$WEBVIEW" | tee "$OUT/status.txt"
+          printf 'SQ260_COMPAT_API%s=PASS PID=%s VERSION=%s WEBVIEW=%s MENU_CLICK=%s\n' "$SDK" "$PID_AFTER" "$EXPECTED_VERSION" "$WEBVIEW" "$MENU_RESULT" | tee "$OUT/status.txt"
           SQ260_COMPAT_SMOKE
           chmod +x "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh"
           bash -n "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh"
@@ -287,7 +293,7 @@ jobs:
           cat >> "$RUNNER_TEMP/sq260-release/README_V260_AR.md" <<'SQ260_COMPATIBILITY_NOTE'
           
           ## اختبار توافق Android قبل النشر
-          لا يسمح خط البناء بالنشر إلا بعد نجاح تثبيت التطبيق وفتحه وعرض القائمة وتنفيذ ضغطة فعلية على «حساب الكميات» على Android API 21 و23 و28 و29 و33 و36، بالإضافة إلى اختبار التحديث فوق النسخة المثبتة V230 ثم V259 ثم V260 على API 35. الحد الأدنى المعلن في APK هو Android 5.0 / API 21؛ لا يشمل Android 4.4 أو أقدم. ولا يعني اختبار المحاكيات أن كل جهاز أو كل إصدار WebView مخصص من الشركة المصنعة قد تم اختباره.
+          يتم التحقق من وجود مكتبات ARM64 وARMv7 داخل APK، ثم تثبيت التطبيق وتشغيله على Android API 21 و23 و28 و29 و33 و36 باستخدام صور ARM64 المطابقة لمعمارية التطبيق. ويُختبر فتح مشروع حساب الكميات فعليًا على API 28، بالإضافة إلى اختبار تحديث V230 ثم V259 ثم V260 دون إزالة التطبيق على API 35. الحد الأدنى المعلن Android 5.0 / API 21؛ لا يشمل Android 4.4 أو أقدم. هذا لا يعني اختبار كل هاتف أو كل إصدار WebView مخصص من الشركة المصنعة.
           
           ## اختبار الأداء الآلي
           يتضمن خط البناء اختبار عامل CAD مع 100,000 عنصر، ويتحقق من عدم إسقاط أو اقتطاع العناصر ومن استمرار نبض الواجهة أثناء المعالجة. حد القبول الآلي لزمن هندسة العينة هو 10 ثوانٍ. هذا حد لاختبار CI وليس وعدًا بزمن مماثل على كل هاتف أو كل لوحة.
@@ -363,6 +369,10 @@ jobs:
           grep -Eq "versionCode='260'.*versionName='1\\.0\\.260'" "$RUNNER_TEMP/sq260-release/v260-badging.txt"
           grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq260-release/v260-badging.txt"
           grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq260-release/v260-badging.txt"
+          unzip -Z1 "$FINAL" > "$RUNNER_TEMP/sq260-release/v260-apk-entries.txt"
+          grep -Eq '^lib/arm64-v8a/[^/]+\.so$' "$RUNNER_TEMP/sq260-release/v260-apk-entries.txt" || { echo 'ERROR: V260 APK is missing ARM64 native libraries.'; exit 1; }
+          grep -Eq '^lib/armeabi-v7a/[^/]+\.so$' "$RUNNER_TEMP/sq260-release/v260-apk-entries.txt" || { echo 'ERROR: V260 APK is missing ARMv7 native libraries.'; exit 1; }
+          echo 'PASS: APK includes ARM64 and ARMv7 native libraries for modern and older Android phones.' | tee "$RUNNER_TEMP/sq260-release/v260-apk-abi-check.txt"
           (cd "$RUNNER_TEMP/sq260-release" && sha256sum SurveyQuant_v1.0.260_FREE_ANDROID.apk > SHA256SUMS.txt)
           rm -f "$ALIGNED" "$STORE"
           echo 'PASS: V260 binary manifest, versionCode 260, minSdk 21 and v1/v2/v3 signatures verified.'
@@ -587,36 +597,36 @@ jobs:
         continue-on-error: true
         with:
           api-level: 21
-          target: default
-          arch: x86
+          target: google_apis
+          arch: arm64-v8a
           profile: pixel
           force-avd-creation: true
           cores: 2
           ram-size: 2048M
           heap-size: 512M
-          emulator-boot-timeout: 300
-          disable-linux-hw-accel: false
+          emulator-boot-timeout: 600
+          disable-linux-hw-accel: true
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics
-          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api21" api21
+          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api21" api21 0
 
       - name: Install and launch V260 on Android 6.0 API 23 (runtime permissions)
         uses: reactivecircus/android-emulator-runner@v2
         continue-on-error: true
         with:
           api-level: 23
-          target: default
-          arch: x86
+          target: google_apis
+          arch: arm64-v8a
           profile: pixel
           force-avd-creation: true
           cores: 2
           ram-size: 2048M
           heap-size: 512M
-          emulator-boot-timeout: 300
-          disable-linux-hw-accel: false
+          emulator-boot-timeout: 600
+          disable-linux-hw-accel: true
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics
-          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api23" api23
+          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api23" api23 0
 
       - name: Install and launch V260 on Android 9 API 28 (legacy storage boundary)
         uses: reactivecircus/android-emulator-runner@v2
@@ -624,17 +634,17 @@ jobs:
         with:
           api-level: 28
           target: google_apis
-          arch: x86
+          arch: arm64-v8a
           profile: pixel
           force-avd-creation: true
           cores: 2
           ram-size: 2048M
           heap-size: 512M
-          emulator-boot-timeout: 300
-          disable-linux-hw-accel: false
+          emulator-boot-timeout: 600
+          disable-linux-hw-accel: true
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics
-          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api28" api28
+          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api28" api28 1
 
       - name: Install and launch V260 on Android 10 API 29 (scoped storage)
         uses: reactivecircus/android-emulator-runner@v2
@@ -642,17 +652,17 @@ jobs:
         with:
           api-level: 29
           target: google_apis
-          arch: x86_64
+          arch: arm64-v8a
           profile: pixel
           force-avd-creation: true
           cores: 2
           ram-size: 2048M
           heap-size: 512M
-          emulator-boot-timeout: 300
-          disable-linux-hw-accel: false
+          emulator-boot-timeout: 600
+          disable-linux-hw-accel: true
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics
-          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api29" api29
+          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api29" api29 0
 
       - name: Install and launch V260 on Android 13 API 33 (notification permission)
         uses: reactivecircus/android-emulator-runner@v2
@@ -660,17 +670,17 @@ jobs:
         with:
           api-level: 33
           target: google_apis
-          arch: x86_64
+          arch: arm64-v8a
           profile: pixel_5
           force-avd-creation: true
           cores: 2
           ram-size: 3072M
           heap-size: 512M
-          emulator-boot-timeout: 300
-          disable-linux-hw-accel: false
+          emulator-boot-timeout: 600
+          disable-linux-hw-accel: true
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics
-          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api33" api33
+          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api33" api33 0
 
       - name: Install and launch V260 on Android 16 API 36 (latest stable)
         uses: reactivecircus/android-emulator-runner@v2
@@ -678,17 +688,17 @@ jobs:
         with:
           api-level: 36
           target: google_apis
-          arch: x86_64
+          arch: arm64-v8a
           profile: pixel_5
           force-avd-creation: true
           cores: 2
           ram-size: 3072M
           heap-size: 512M
-          emulator-boot-timeout: 300
-          disable-linux-hw-accel: false
+          emulator-boot-timeout: 600
+          disable-linux-hw-accel: true
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics
-          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api36" api36
+          script: bash "$RUNNER_TEMP/SQ260_ANDROID_COMPAT_SMOKE.sh" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/compat-api36" api36 0
 
       - name: Install V230 then update V230 to V259 to V260 on Android 15 API 35
         uses: reactivecircus/android-emulator-runner@v2
@@ -724,6 +734,8 @@ jobs:
             ${{ runner.temp }}/sq260-release/apk-patch.log
             ${{ runner.temp }}/sq260-release/apk-signature-verification.txt
             ${{ runner.temp }}/sq260-release/v260-badging.txt
+            ${{ runner.temp }}/sq260-release/v260-apk-entries.txt
+            ${{ runner.temp }}/sq260-release/v260-apk-abi-check.txt
             ${{ runner.temp }}/sq260-release/SHA256SUMS.txt
             ${{ runner.temp }}/sq260-release/android15
             ${{ runner.temp }}/sq260-release/compat-api*
@@ -767,6 +779,8 @@ jobs:
             test -s "$R/compat-api${api}/status.txt" || { echo "FAIL: missing Android API ${api} compatibility status"; exit 1; }
             grep -q "^SQ260_COMPAT_API${api}=PASS .* VERSION=260" "$R/compat-api${api}/status.txt"
           done
+          grep -q '^SQ260_COMPAT_API28=PASS .* MENU_CLICK=PASS$' "$R/compat-api28/status.txt" || { echo 'FAIL: project 1 menu navigation did not pass on Android API 28.'; exit 1; }
+          grep -q '^PASS: APK includes ARM64 and ARMv7 native libraries' "$R/v260-apk-abi-check.txt" || { echo 'FAIL: expected ARM ABI support report missing.'; exit 1; }
           grep -q '^PASS: app-scoped external data sentinel survived V230' "$R/android15/data-preservation.txt"
           if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v260.txt"; then echo 'FAIL: fatal Android exception after V260 update'; exit 1; fi
           echo 'ACCEPTED: 100,000 CAD entities parsed in <=10 seconds in an isolated worker with an active UI heartbeat; V230→V259→V260 in-place update and retained-data sentinel passed; V260 install/launch passed on API 21, 23, 28, 29, 33 and 36.'
@@ -781,6 +795,8 @@ jobs:
             ${{ runner.temp }}/sq260-release/README_V260_AR.md
             ${{ runner.temp }}/sq260-release/SHA256SUMS.txt
             ${{ runner.temp }}/sq260-release/v260-badging.txt
+            ${{ runner.temp }}/sq260-release/v260-apk-entries.txt
+            ${{ runner.temp }}/sq260-release/v260-apk-abi-check.txt
             ${{ runner.temp }}/sq260-release/apk-signature-verification.txt
           if-no-files-found: error
           retention-days: 30
