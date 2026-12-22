@@ -1,0 +1,281 @@
+name: Build SurveyQuant v1.0.258 - Full CAD Board, Five Survey Formats and Base Offset
+run-name: SurveyQuant V258 - read-only CAD, EXL TEXT CSV SDR PNT and signed surface offset
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip"
+      - ".github/workflows/build-v258-open-board-survey-offset.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v258-open-board-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+      V257_RUN_ID: "51049447929"
+      V257_APK_SHA256: "6a76e449647d90ccd45bcb719bf55f10c87e9fa6b1eb6c1db33fe876c148fac5"
+      RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify and unpack the V258 source package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V258_OPEN_BOARD_PATCH_PACKAGE.zip"
+          test -s "$PACKAGE"
+          unzip -tq "$PACKAGE"
+          unzip -oq "$PACKAGE" -d "$GITHUB_WORKSPACE"
+          required=(SQ258_PATCH_HTML.py SQ258_PATCH_APK.py SQ258_PATCH_APK_TEST.py SQ258_HTML_INTEGRATION_TEST.py SQ258_EXTRACT_MODULE.py SQ258_EARTHWORKS_TEST.js SQ258_ANDROID15_TEST.sh README_V258_AR.md)
+          for f in "${required[@]}"; do test -s "$GITHUB_WORKSPACE/$f" || { echo "ERROR: missing V258 source $f"; exit 1; }; done
+          echo 'PASS: V258 source package integrity and required files verified.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK API 35 build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          { echo "ANDROID_HOME=$SDK_ROOT"; echo "ANDROID_SDK_ROOT=$SDK_ROOT"; } >> "$GITHUB_ENV"
+          { echo "$SDK_ROOT/platform-tools"; echo "$SDK_ROOT/build-tools/35.0.0"; } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download exact accepted V257 APK baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.257-FREE-ANDROID-APK-ACCEPTED
+          repository: ${{ github.repository }}
+          run-id: "51049447929"
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq258-v257-base
+
+      - name: Verify V257 baseline and extract the shipped application HTML
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$(find "$RUNNER_TEMP/sq258-v257-base" -type f -name 'SurveyQuant_v1.0.257_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE"
+          echo "$V257_APK_SHA256  $BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          mkdir -p "$RUNNER_TEMP/sq258-build" "$RUNNER_TEMP/sq258-release"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/sq258-build/v257-badging.txt"
+          grep -Eq "versionCode='257'.*versionName='1\\.0\\.257'" "$RUNNER_TEMP/sq258-build/v257-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq258-build/v257-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq258-build/v257-badging.txt"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE" > "$RUNNER_TEMP/sq258-build/v257-signature.txt" 2>&1
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$BASE_CERT" = "$RELEASE_CERT_SHA256"
+          cp "$BASE" "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.257_BASE.apk"
+          unzip -p "$BASE" assets/index.html > "$RUNNER_TEMP/sq258-build/index-v257.html"
+          test -s "$RUNNER_TEMP/sq258-build/index-v257.html"
+          echo "BASE_CERT=$BASE_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: exact V257 baseline, app id, minSdk, original signer and embedded application HTML verified.'
+
+      - name: Patch V258 HTML and run source and numeric regressions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile SQ258_PATCH_HTML.py SQ258_PATCH_APK.py SQ258_PATCH_APK_TEST.py SQ258_HTML_INTEGRATION_TEST.py SQ258_EXTRACT_MODULE.py
+          bash -n SQ258_ANDROID15_TEST.sh
+          python3 SQ258_PATCH_HTML.py --html "$RUNNER_TEMP/sq258-build/index-v257.html" --output "$RUNNER_TEMP/sq258-build/index-v258.html" | tee "$RUNNER_TEMP/sq258-release/html-patch.log"
+          python3 SQ258_HTML_INTEGRATION_TEST.py "$RUNNER_TEMP/sq258-build/index-v258.html" | tee "$RUNNER_TEMP/sq258-release/html-integration.log"
+          python3 SQ258_EXTRACT_MODULE.py "$RUNNER_TEMP/sq258-build/index-v258.html" "$RUNNER_TEMP/sq258-build/earthworks-v258.js"
+          node --check "$RUNNER_TEMP/sq258-build/earthworks-v258.js"
+          cp "$RUNNER_TEMP/sq258-build/earthworks-v258.js" ./earthworks-v258.js
+          node SQ258_EARTHWORKS_TEST.js | tee "$RUNNER_TEMP/sq258-release/earthworks-regression.log"
+          grep -q '"result":"PASS"' "$RUNNER_TEMP/sq258-release/earthworks-regression.log"
+          grep -q 'PASS: V258 HTML UI controls' "$RUNNER_TEMP/sq258-release/html-integration.log"
+          cp README_V258_AR.md "$RUNNER_TEMP/sq258-release/README_V258_AR.md"
+
+      - name: Patch APK and prove all unrelated APK payload is preserved
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 SQ258_PATCH_APK.py \
+            --base-apk "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.257_BASE.apk" \
+            --index-html "$RUNNER_TEMP/sq258-build/index-v258.html" \
+            --output-apk "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.258_UNSIGNED.apk" \
+            --report "$RUNNER_TEMP/sq258-release/SQ258_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq258-release/apk-patch.log"
+          unzip -tq "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.258_UNSIGNED.apk"
+          python3 SQ258_PATCH_APK_TEST.py \
+            --base-apk "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.257_BASE.apk" \
+            --patched-apk "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.258_UNSIGNED.apk" \
+            --html "$RUNNER_TEMP/sq258-build/index-v258.html" | tee "$RUNNER_TEMP/sq258-release/apk-preservation-regression.log"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq258-release/apk-preservation-regression.log"
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.258_UNSIGNED.apk" > "$RUNNER_TEMP/sq258-release/v258-unsigned-badging.txt"
+          grep -Eq "versionCode='258'.*versionName='1\\.0\\.258'" "$RUNNER_TEMP/sq258-release/v258-unsigned-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq258-release/v258-unsigned-badging.txt"
+          echo 'PASS: independent aapt parses V258 binary manifest and confirms app id/version.'
+
+      - name: Align, sign and verify V258 with the existing release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.258_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq258-release/SurveyQuant_v1.0.258_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.258_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$FINAL" "$ALIGNED"
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RUNNER_TEMP/sq258-release/apk-signature-verification.txt" 2>&1
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RUNNER_TEMP/sq258-release/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/sq258-release/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/sq258-release/apk-signature-verification.txt"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$NEW_CERT" = "$BASE_CERT"
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq258-release/v258-badging.txt"
+          "$SDK_BUILD/aapt" dump permissions "$FINAL" > "$RUNNER_TEMP/sq258-release/v258-permissions.txt"
+          grep -Eq "versionCode='258'.*versionName='1\\.0\\.258'" "$RUNNER_TEMP/sq258-release/v258-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq258-release/v258-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq258-release/v258-badging.txt"
+          grep -Fq 'android.permission.CAMERA' "$RUNNER_TEMP/sq258-release/v258-permissions.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS' "$RUNNER_TEMP/sq258-release/v258-permissions.txt"
+          unzip -tq "$FINAL"
+          (cd "$RUNNER_TEMP/sq258-release" && sha256sum SurveyQuant_v1.0.258_FREE_ANDROID.apk > SHA256SUMS.txt)
+          rm -f "$ALIGNED" "$STORE"
+          echo 'PASS: V258 aligned, v1/v2/v3 signed with existing release key; version, package and minSdk verified.'
+
+      - name: Enable KVM permissions for Android 15 emulator
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -e /dev/kvm ]]; then echo 'ERROR: /dev/kvm is missing; Android 15 emulator cannot start safely.'; exit 1; fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 0666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          adb kill-server || true
+          adb start-server
+          adb devices -l
+          echo 'PASS: KVM and ADB ready.'
+
+      - name: Install V257 then update in place to V258 on Android 15 API 35
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          force-avd-creation: true
+          cores: 2
+          ram-size: 3072M
+          heap-size: 512M
+          emulator-boot-timeout: 300
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
+          script: bash "$GITHUB_WORKSPACE/SQ258_ANDROID15_TEST.sh" "$RUNNER_TEMP/sq258-build/SurveyQuant_v1.0.257_BASE.apk" "$RUNNER_TEMP/sq258-release/SurveyQuant_v1.0.258_FREE_ANDROID.apk" "$RUNNER_TEMP/sq258-release/android15"
+
+      - name: Upload V258 diagnostics (never an APK)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.258-DIAGNOSTICS-NOT-APK
+          path: |
+            ${{ runner.temp }}/sq258-release/README_V258_AR.md
+            ${{ runner.temp }}/sq258-release/html-patch.log
+            ${{ runner.temp }}/sq258-release/html-integration.log
+            ${{ runner.temp }}/sq258-release/earthworks-regression.log
+            ${{ runner.temp }}/sq258-release/apk-patch.log
+            ${{ runner.temp }}/sq258-release/apk-preservation-regression.log
+            ${{ runner.temp }}/sq258-release/SQ258_PATCH_REPORT.json
+            ${{ runner.temp }}/sq258-release/android15
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Final V258 acceptance gates
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          R="$RUNNER_TEMP/sq258-release"
+          test -s "$R/SurveyQuant_v1.0.258_FREE_ANDROID.apk"
+          test -s "$R/SHA256SUMS.txt"
+          grep -q '"result": "PASS"' "$R/SQ258_PATCH_REPORT.json"
+          grep -q '"result": "PASS"' "$R/apk-preservation-regression.log"
+          grep -q 'PASS: V258 HTML UI controls' "$R/html-integration.log"
+          grep -q '"result":"PASS"' "$R/earthworks-regression.log"
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$R/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$R/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$R/apk-signature-verification.txt"
+          grep -Eq "versionCode='258'.*versionName='1\\.0\\.258'" "$R/v258-badging.txt"
+          grep -Eq '^SQ258_API35=PASS PID=[0-9]+ VERSION=257$' "$R/android15/status-v257.txt"
+          grep -Eq '^SQ258_API35=PASS PID=[0-9]+ VERSION=258$' "$R/android15/status-v258.txt"
+          grep -q '^PASS: V257 installed and updated in place to V258;' "$R/android15/test-result.txt"
+          if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v258.txt"; then echo 'FAIL: fatal Android exception after V258 update'; exit 1; fi
+          echo 'ACCEPTED: full CAD preview, five survey formats, isolated signed base offset, 666 preserved APK payload entries and Android 15 in-place update passed.'
+
+      - name: Upload accepted signed V258 APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.258-FREE-ANDROID-APK-ACCEPTED
+          path: |
+            ${{ runner.temp }}/sq258-release/SurveyQuant_v1.0.258_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq258-release/README_V258_AR.md
+            ${{ runner.temp }}/sq258-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq258-release/v258-badging.txt
+            ${{ runner.temp }}/sq258-release/apk-signature-verification.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish immutable V258 GitHub release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.258
+          name: SurveyQuant v1.0.258 - Full CAD, Five Survey Formats and Base Offset
+          body_path: ${{ runner.temp }}/sq258-release/README_V258_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            ${{ runner.temp }}/sq258-release/SurveyQuant_v1.0.258_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq258-release/README_V258_AR.md
+            ${{ runner.temp }}/sq258-release/SHA256SUMS.txt
