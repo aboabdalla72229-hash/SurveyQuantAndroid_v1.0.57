@@ -1,0 +1,306 @@
+name: Build SurveyQuant v1.0.259 - Full CAD Board, Five Survey Formats and Base Offset
+run-name: SurveyQuant V259 - read-only CAD, EXL TEXT CSV SDR PNT and signed surface offset
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SurveyQuant_V259_DELIVERY_BUNDLE.zip"
+      - "SurveyQuant_V259_OPEN_BOARD_PATCH_PACKAGE.zip"
+      - ".github/workflows/build-v259-open-board-update-performance.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v259-open-board-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+      V258_RUN_ID: "51063444560"
+      V258_APK_SHA256: "9be0cab91f436edb5a4053d33b0f030c7c2f005aafa70395fbb08c031f0dfac3"
+      RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify and unpack the V259 source package (direct ZIP or delivery bundle)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          DIRECT_PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V259_OPEN_BOARD_PATCH_PACKAGE.zip"
+          DELIVERY_BUNDLE="$GITHUB_WORKSPACE/SurveyQuant_V259_DELIVERY_BUNDLE.zip"
+          PACKAGE="$RUNNER_TEMP/SurveyQuant_V259_OPEN_BOARD_PATCH_PACKAGE.zip"
+          if [[ -s "$DIRECT_PACKAGE" ]]; then
+            cp "$DIRECT_PACKAGE" "$PACKAGE"
+            echo 'SOURCE_PACKAGE=direct'
+          elif [[ -s "$DELIVERY_BUNDLE" ]]; then
+            unzip -tq "$DELIVERY_BUNDLE"
+            mapfile -t nested_packages < <(unzip -Z1 "$DELIVERY_BUNDLE" | awk '$0 == "SurveyQuant_V259_OPEN_BOARD_PATCH_PACKAGE.zip" {print}')
+            if [[ "${#nested_packages[@]}" -ne 1 ]]; then
+              echo 'ERROR: delivery bundle must contain exactly one SurveyQuant_V259_OPEN_BOARD_PATCH_PACKAGE.zip at its root.'
+              unzip -Z1 "$DELIVERY_BUNDLE" | sed -n '1,80p'
+              exit 1
+            fi
+            unzip -p "$DELIVERY_BUNDLE" "${nested_packages[0]}" > "$PACKAGE"
+            test -s "$PACKAGE"
+            echo 'SOURCE_PACKAGE=delivery-bundle'
+          else
+            echo 'ERROR: upload either SurveyQuant_V259_DELIVERY_BUNDLE.zip or SurveyQuant_V259_OPEN_BOARD_PATCH_PACKAGE.zip to the repository root.'
+            ls -la "$GITHUB_WORKSPACE" | sed -n '1,100p'
+            exit 1
+          fi
+          unzip -tq "$PACKAGE"
+          unzip -oq "$PACKAGE" -d "$GITHUB_WORKSPACE"
+          required=(SQ259_PATCH_HTML.py SQ259_PATCH_APK.py SQ259_PATCH_APK_TEST.py SQ259_HTML_INTEGRATION_TEST.py SQ259_EXTRACT_MODULE.py SQ259_UPDATE_VERSION_TEST.py SQ259_EARTHWORKS_TEST.js SQ259_ANDROID15_TEST.sh README_V259_AR.md)
+          for f in "${required[@]}"; do test -s "$GITHUB_WORKSPACE/$f" || { echo "ERROR: missing V259 source $f after extracting package"; exit 1; }; done
+          echo 'PASS: V259 source package integrity and all required files verified.'
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Android SDK API 35 build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          { echo "ANDROID_HOME=$SDK_ROOT"; echo "ANDROID_SDK_ROOT=$SDK_ROOT"; } >> "$GITHUB_ENV"
+          { echo "$SDK_ROOT/platform-tools"; echo "$SDK_ROOT/build-tools/35.0.0"; } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download exact accepted V258 APK baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.258-FREE-ANDROID-APK-ACCEPTED
+          repository: ${{ github.repository }}
+          run-id: "51063444560"
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq258-v258-base
+
+      - name: Verify V258 baseline and extract the shipped application HTML
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$(find "$RUNNER_TEMP/sq258-v258-base" -type f -name 'SurveyQuant_v1.0.258_FREE_ANDROID.apk' -print -quit)"
+          test -s "$BASE"
+          echo "$V258_APK_SHA256  $BASE" | sha256sum -c -
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          mkdir -p "$RUNNER_TEMP/sq259-build" "$RUNNER_TEMP/sq259-release"
+          "$SDK_BUILD/aapt" dump badging "$BASE" > "$RUNNER_TEMP/sq259-build/v258-badging.txt"
+          grep -Eq "versionCode='258'.*versionName='1\\.0\\.258'" "$RUNNER_TEMP/sq259-build/v258-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq259-build/v258-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq259-build/v258-badging.txt"
+          "$SDK_BUILD/apksigner" verify --verbose "$BASE" > "$RUNNER_TEMP/sq259-build/v258-signature.txt" 2>&1
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$BASE_CERT" = "$RELEASE_CERT_SHA256"
+          cp "$BASE" "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.258_BASE.apk"
+          unzip -p "$BASE" assets/index.html > "$RUNNER_TEMP/sq259-build/index-v258.html"
+          test -s "$RUNNER_TEMP/sq259-build/index-v258.html"
+          echo "BASE_CERT=$BASE_CERT" >> "$GITHUB_ENV"
+          echo 'PASS: exact V258 baseline, app id, minSdk, original signer and embedded application HTML verified.'
+
+      - name: Patch V259 HTML and run source and numeric regressions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile SQ259_PATCH_HTML.py SQ259_PATCH_APK.py SQ259_PATCH_APK_TEST.py SQ259_HTML_INTEGRATION_TEST.py SQ259_EXTRACT_MODULE.py SQ259_UPDATE_VERSION_TEST.py
+          bash -n SQ259_ANDROID15_TEST.sh
+          python3 SQ259_PATCH_HTML.py --html "$RUNNER_TEMP/sq259-build/index-v258.html" --output "$RUNNER_TEMP/sq259-build/index-v259.html" | tee "$RUNNER_TEMP/sq259-release/html-patch.log"
+          python3 SQ259_HTML_INTEGRATION_TEST.py "$RUNNER_TEMP/sq259-build/index-v259.html" | tee "$RUNNER_TEMP/sq259-release/html-integration.log"
+          python3 SQ259_UPDATE_VERSION_TEST.py "$RUNNER_TEMP/sq259-build/index-v259.html" | tee "$RUNNER_TEMP/sq259-release/update-version-regression.log"
+          python3 SQ259_EXTRACT_MODULE.py "$RUNNER_TEMP/sq259-build/index-v259.html" "$RUNNER_TEMP/sq259-build/earthworks-v259.js"
+          node --check "$RUNNER_TEMP/sq259-build/earthworks-v259.js"
+          cp "$RUNNER_TEMP/sq259-build/earthworks-v259.js" ./earthworks-v259.js
+          node SQ259_EARTHWORKS_TEST.js | tee "$RUNNER_TEMP/sq259-release/earthworks-regression.log"
+          grep -q '"result":"PASS"' "$RUNNER_TEMP/sq259-release/earthworks-regression.log"
+          grep -q 'PASS: V259 HTML UI controls' "$RUNNER_TEMP/sq259-release/html-integration.log"
+          grep -q 'PASS: installed=1000259 latest=1000259' "$RUNNER_TEMP/sq259-release/update-version-regression.log"
+          cp README_V259_AR.md "$RUNNER_TEMP/sq259-release/README_V259_AR.md"
+
+      - name: Patch APK and prove all unrelated APK payload is preserved
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 SQ259_PATCH_APK.py \
+            --base-apk "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.258_BASE.apk" \
+            --index-html "$RUNNER_TEMP/sq259-build/index-v259.html" \
+            --output-apk "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.259_UNSIGNED.apk" \
+            --report "$RUNNER_TEMP/sq259-release/SQ259_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq259-release/apk-patch.log"
+          unzip -tq "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.259_UNSIGNED.apk"
+          python3 SQ259_PATCH_APK_TEST.py \
+            --base-apk "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.258_BASE.apk" \
+            --patched-apk "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.259_UNSIGNED.apk" \
+            --html "$RUNNER_TEMP/sq259-build/index-v259.html" | tee "$RUNNER_TEMP/sq259-release/apk-preservation-regression.log"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq259-release/apk-preservation-regression.log"
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.259_UNSIGNED.apk" > "$RUNNER_TEMP/sq259-release/v259-unsigned-badging.txt"
+          grep -Eq "versionCode='259'.*versionName='1\\.0\\.259'" "$RUNNER_TEMP/sq259-release/v259-unsigned-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq259-release/v259-unsigned-badging.txt"
+          echo 'PASS: independent aapt parses V259 binary manifest and confirms app id/version.'
+
+      - name: Align, sign and verify V259 with the existing release key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "ERROR: missing secret $name"; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          ALIGNED="$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.259_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq259-release/SurveyQuant_v1.0.259_FREE_ANDROID.apk"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.259_UNSIGNED.apk" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD --key-pass env:SURVEYQUANT_KEY_PASSWORD --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$FINAL" "$ALIGNED"
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RUNNER_TEMP/sq259-release/apk-signature-verification.txt" 2>&1
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RUNNER_TEMP/sq259-release/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/sq259-release/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/sq259-release/apk-signature-verification.txt"
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$NEW_CERT" = "$BASE_CERT"
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq259-release/v259-badging.txt"
+          "$SDK_BUILD/aapt" dump permissions "$FINAL" > "$RUNNER_TEMP/sq259-release/v259-permissions.txt"
+          grep -Eq "versionCode='259'.*versionName='1\\.0\\.259'" "$RUNNER_TEMP/sq259-release/v259-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq259-release/v259-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq259-release/v259-badging.txt"
+          grep -Fq 'android.permission.CAMERA' "$RUNNER_TEMP/sq259-release/v259-permissions.txt"
+          grep -Fq 'android.permission.POST_NOTIFICATIONS' "$RUNNER_TEMP/sq259-release/v259-permissions.txt"
+          unzip -tq "$FINAL"
+          (cd "$RUNNER_TEMP/sq259-release" && sha256sum SurveyQuant_v1.0.259_FREE_ANDROID.apk > SHA256SUMS.txt)
+          rm -f "$ALIGNED" "$STORE"
+          echo 'PASS: V259 aligned, v1/v2/v3 signed with existing release key; version, package and minSdk verified.'
+
+      - name: Enable KVM permissions for Android 15 emulator
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -e /dev/kvm ]]; then echo 'ERROR: /dev/kvm is missing; Android 15 emulator cannot start safely.'; exit 1; fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 0666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          adb kill-server || true
+          adb start-server
+          adb devices -l
+          echo 'PASS: KVM and ADB ready.'
+
+      - name: Install V258 then update in place to V259 on Android 15 API 35
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          force-avd-creation: true
+          cores: 2
+          ram-size: 3072M
+          heap-size: 512M
+          emulator-boot-timeout: 300
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
+          script: bash "$GITHUB_WORKSPACE/SQ259_ANDROID15_TEST.sh" "$RUNNER_TEMP/sq259-build/SurveyQuant_v1.0.258_BASE.apk" "$RUNNER_TEMP/sq259-release/SurveyQuant_v1.0.259_FREE_ANDROID.apk" "$RUNNER_TEMP/sq259-release/android15"
+
+      - name: Upload V259 diagnostics (never an APK)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.259-DIAGNOSTICS-NOT-APK
+          path: |
+            ${{ runner.temp }}/sq259-release/README_V259_AR.md
+            ${{ runner.temp }}/sq259-release/html-patch.log
+            ${{ runner.temp }}/sq259-release/html-integration.log
+            ${{ runner.temp }}/sq259-release/update-version-regression.log
+            ${{ runner.temp }}/sq259-release/earthworks-regression.log
+            ${{ runner.temp }}/sq259-release/apk-patch.log
+            ${{ runner.temp }}/sq259-release/apk-preservation-regression.log
+            ${{ runner.temp }}/sq259-release/SQ259_PATCH_REPORT.json
+            ${{ runner.temp }}/sq259-release/android15
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Final V259 acceptance gates
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          R="$RUNNER_TEMP/sq259-release"
+          test -s "$R/SurveyQuant_v1.0.259_FREE_ANDROID.apk"
+          test -s "$R/SHA256SUMS.txt"
+          grep -q '"result": "PASS"' "$R/SQ259_PATCH_REPORT.json"
+          grep -q '"result": "PASS"' "$R/apk-preservation-regression.log"
+          grep -q 'PASS: V259 HTML UI controls' "$R/html-integration.log"
+          grep -q 'PASS: installed=1000259 latest=1000259' "$R/update-version-regression.log"
+          grep -q '"result":"PASS"' "$R/earthworks-regression.log"
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$R/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$R/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$R/apk-signature-verification.txt"
+          grep -Eq "versionCode='259'.*versionName='1\\.0\\.259'" "$R/v259-badging.txt"
+          grep -Eq '^SQ259_API35=PASS PID=[0-9]+ VERSION=258$' "$R/android15/status-v258.txt"
+          grep -Eq '^SQ259_API35=PASS PID=[0-9]+ VERSION=259$' "$R/android15/status-v259.txt"
+          grep -q '^PASS: V258 installed and updated in place to V259;' "$R/android15/test-result.txt"
+          if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v259.txt"; then echo 'FAIL: fatal Android exception after V259 update'; exit 1; fi
+          echo 'ACCEPTED: full CAD preview, five survey formats, isolated signed base offset, 666 preserved APK payload entries and Android 15 in-place update passed.'
+
+      - name: Upload accepted signed V259 APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.259-FREE-ANDROID-APK-ACCEPTED
+          path: |
+            ${{ runner.temp }}/sq259-release/SurveyQuant_v1.0.259_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq259-release/README_V259_AR.md
+            ${{ runner.temp }}/sq259-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq259-release/v259-badging.txt
+            ${{ runner.temp }}/sq259-release/apk-signature-verification.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish immutable V259 GitHub release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.259
+          name: SurveyQuant v1.0.259 - Full CAD, Five Survey Formats and Base Offset
+          body_path: ${{ runner.temp }}/sq259-release/README_V259_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            ${{ runner.temp }}/sq259-release/SurveyQuant_v1.0.259_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq259-release/README_V259_AR.md
+            ${{ runner.temp }}/sq259-release/SHA256SUMS.txt
