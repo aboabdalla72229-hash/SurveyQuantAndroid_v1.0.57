@@ -287,6 +287,9 @@ jobs:
               adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PKG" 2>&1 || true
               echo '--- pid ---'
               adb shell pidof "$PKG" 2>&1 || true
+              echo '--- runtime permissions ---'
+              adb shell pm check-permission android.permission.POST_NOTIFICATIONS "$PKG" 2>&1 || true
+              adb shell pm check-permission android.permission.CAMERA "$PKG" 2>&1 || true
               echo '--- package dump ---'
               adb shell dumpsys package "$PKG" 2>&1 || true
               echo '--- activity dump ---'
@@ -320,6 +323,26 @@ jobs:
             package_path="$(adb shell pm path "$PKG" 2>/dev/null | tr -d '\r' | head -n 1 || true)"
             [[ "$package_path" == package:* ]] || fail "$label" "Package Manager returned no installed APK path for ${PKG}"
           }
+
+          # Android 13+ can place the runtime permission controller above MainActivity.
+          # The earlier test left this system dialog open during V230->V259, so the next
+          # am start was delivered to PermissionController instead of starting a new app process.
+          # Grant all dangerous permissions declared by the current APK before first launch.
+          grant_runtime_permissions() {
+            local label="$1" permission grant_output state
+            local report="$OUT/runtime-permissions-${label}.txt"
+            : > "$report"
+            for permission in \
+              android.permission.POST_NOTIFICATIONS \
+              android.permission.CAMERA; do
+              if ! grant_output="$(adb shell pm grant "$PKG" "$permission" 2>&1 | tr -d '\r')"; then
+                fail "$label" "could not grant runtime permission ${permission}: ${grant_output:-no output}"
+              fi
+              state="$(adb shell pm check-permission "$permission" "$PKG" 2>&1 | tr -d '\r' | tail -n 1)"
+              [[ "$state" == granted ]] || fail "$label" "runtime permission ${permission} is not granted after pm grant (state=${state:-EMPTY})"
+              printf 'GRANTED %s\n' "$permission" >> "$report"
+            done
+          }
           
           resolve_launcher() {
             local label="$1" output component
@@ -342,6 +365,9 @@ jobs:
             fi
             launch_output="$(cat "$OUT/launch-${label}.txt")"
             grep -Eq '^Status: ok([[:space:]]|$)' <<< "$launch_output" || fail "$label" "ActivityManager did not confirm successful launch of ${component}. Output: ${launch_output}"
+            if ! grep -Eq '^Activity: com\.surveyquant\.app/(.*\.)?MainActivity$' <<< "$launch_output"; then
+              fail "$label" "launcher did not reach SurveyQuant MainActivity; system permission UI or another activity is still on top. Output: ${launch_output}"
+            fi
           
             pid=''
             for _ in $(seq 1 "$START_WAIT_SECONDS"); do
@@ -374,6 +400,7 @@ jobs:
             local apk="$1" expected="$2" label="$3"
             adb install -r "$apk" 2>&1 | tee "$OUT/install-${label}.txt"
             grep -q 'Success' "$OUT/install-${label}.txt" || fail "$label" "adb install -r did not report Success for version ${expected}."
+            grant_runtime_permissions "$label"
             launch_and_verify "$expected" "$label"
           }
           
@@ -398,7 +425,7 @@ jobs:
           SQ260_TEST_SCRIPT
           chmod +x "$RUNNER_TEMP/SQ260_ANDROID15_TEST_FIXED.sh"
           bash -n "$RUNNER_TEMP/SQ260_ANDROID15_TEST_FIXED.sh"
-          echo 'PASS: explicit Android 15 launcher, version, process and data-preservation test prepared.'
+          echo 'PASS: Android 15 permission grants, explicit MainActivity launch, process and data-preservation test prepared.'
 
       - name: Install V230 then update V230 to V259 to V260 on Android 15 API 35
         uses: reactivecircus/android-emulator-runner@v2
