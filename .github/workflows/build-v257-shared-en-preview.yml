@@ -1,5 +1,5 @@
-name: Build SurveyQuant v1.0.257 - Shared E/N Preview and Drawn CAD Symbols
-run-name: SurveyQuant V257 - Plot to CAD coordinate frame, anchored zoom and point symbols
+name: Build SurveyQuant v1.0.257 - Shared E/N Preview and Drawn CAD Symbols (Binary Manifest Safe Patch)
+run-name: SurveyQuant V257 - Plot to CAD frame, drawn point symbols and binary AXML-safe APK patch
 
 on:
   workflow_dispatch:
@@ -46,8 +46,8 @@ jobs:
           unzip -q "$PACKAGE" -d "$SRC"
           required=(
             SQ257_PATCH_HTML.py SQ257_EXTRACT_MODULE.py SQ257_EARTHWORKS_TEST.js
-            SQ257_HTML_INTEGRATION_TEST.py SQ257_PATCH_APK.py SQ257_ANDROID15_TEST.sh
-            README_V257_AR.md
+            SQ257_HTML_INTEGRATION_TEST.py SQ257_PATCH_APK.py SQ257_PATCH_APK_TEST.py
+            SQ257_ANDROID15_TEST.sh README_V257_AR.md
           )
           for f in "${required[@]}"; do test -s "$SRC/$f" || { echo "ERROR: missing package member $f"; exit 1; }; done
           grep -Fq 'SQ257_SHARED_EN_PREVIEW_ANCHORED_ZOOM_DRAWN_SYMBOLS' "$SRC/SQ257_PATCH_HTML.py"
@@ -66,12 +66,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Android SDK API 35 build tools and apktool
+      - name: Install Android SDK API 35 build tools
         shell: bash
         run: |
           set -Eeuo pipefail
-          sudo apt-get update
-          sudo apt-get install -y apktool
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
           test -x "$SDKMANAGER"
@@ -83,7 +81,6 @@ jobs:
           set -e
           test "$LICENSE_STATUS" -eq 0
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-          apktool --version
           test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
           test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
           test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
@@ -124,7 +121,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd "$SQ257_PACKAGE_DIR"
-          python3 -m py_compile SQ257_PATCH_HTML.py SQ257_EXTRACT_MODULE.py SQ257_HTML_INTEGRATION_TEST.py SQ257_PATCH_APK.py
+          python3 -m py_compile SQ257_PATCH_HTML.py SQ257_EXTRACT_MODULE.py SQ257_HTML_INTEGRATION_TEST.py SQ257_PATCH_APK.py SQ257_PATCH_APK_TEST.py
           bash -n SQ257_ANDROID15_TEST.sh
           python3 SQ257_PATCH_HTML.py --html "$RUNNER_TEMP/sq257-build/index-v256.html" --output "$RUNNER_TEMP/sq257-build/index-v257.html" | tee "$RUNNER_TEMP/sq257-release/html-patch.log"
           python3 SQ257_HTML_INTEGRATION_TEST.py "$RUNNER_TEMP/sq257-build/index-v257.html" | tee "$RUNNER_TEMP/sq257-release/html-integration.log"
@@ -147,6 +144,16 @@ jobs:
             --output-apk "$RUNNER_TEMP/sq257-build/SurveyQuant_v1.0.257_UNSIGNED.apk" \
             --report "$RUNNER_TEMP/sq257-release/SQ257_PATCH_REPORT.json" | tee "$RUNNER_TEMP/sq257-release/apk-patch.log"
           unzip -tq "$RUNNER_TEMP/sq257-build/SurveyQuant_v1.0.257_UNSIGNED.apk"
+          python3 SQ257_PATCH_APK_TEST.py \
+            --base-apk "$RUNNER_TEMP/sq257-build/SurveyQuant_v1.0.256_BASE.apk" \
+            --patched-apk "$RUNNER_TEMP/sq257-build/SurveyQuant_v1.0.257_UNSIGNED.apk" \
+            --html "$RUNNER_TEMP/sq257-build/index-v257.html" | tee "$RUNNER_TEMP/sq257-release/apk-preservation-regression.log"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq257-release/apk-preservation-regression.log"
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$SDK_BUILD/aapt" dump badging "$RUNNER_TEMP/sq257-build/SurveyQuant_v1.0.257_UNSIGNED.apk" > "$RUNNER_TEMP/sq257-release/v257-unsigned-badging.txt"
+          grep -Eq "versionCode='257'.*versionName='1\\.0\\.257'" "$RUNNER_TEMP/sq257-release/v257-unsigned-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq257-release/v257-unsigned-badging.txt"
+          echo 'PASS: aapt independently parses V257 binary manifest and confirms package/version.'
 
       - name: Align, sign and verify V257 with the existing release key
         shell: bash
@@ -215,26 +222,22 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
           script: bash "$SQ257_PACKAGE_DIR/SQ257_ANDROID15_TEST.sh" "$RUNNER_TEMP/sq257-build/SurveyQuant_v1.0.256_BASE.apk" "$RUNNER_TEMP/sq257-release/SurveyQuant_v1.0.257_FREE_ANDROID.apk" "$RUNNER_TEMP/sq257-release/android15"
 
-      - name: Upload tested V257 APK and regression logs
+      - name: Upload V257 diagnostic logs (never an APK)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SurveyQuant-v1.0.257-SHARED-EN-PREVIEW-POINT-SYMBOLS
+          name: SurveyQuant-v1.0.257-DIAGNOSTICS-NOT-APK
           path: |
-            ${{ runner.temp }}/sq257-release/SurveyQuant_v1.0.257_FREE_ANDROID.apk
             ${{ runner.temp }}/sq257-release/README_V257_AR.md
-            ${{ runner.temp }}/sq257-release/SHA256SUMS.txt
-            ${{ runner.temp }}/sq257-release/SQ257_PATCH_REPORT.json
             ${{ runner.temp }}/sq257-release/html-patch.log
             ${{ runner.temp }}/sq257-release/html-integration.log
             ${{ runner.temp }}/sq257-release/earthworks-regression.log
             ${{ runner.temp }}/sq257-release/apk-patch.log
-            ${{ runner.temp }}/sq257-release/apk-signature-verification.txt
-            ${{ runner.temp }}/sq257-release/v257-badging.txt
-            ${{ runner.temp }}/sq257-release/v257-permissions.txt
-            ${{ runner.temp }}/sq257-release/android15/**
+            ${{ runner.temp }}/sq257-release/apk-preservation-regression.log
+            ${{ runner.temp }}/sq257-release/v257-unsigned-badging.txt
+            ${{ runner.temp }}/sq257-release/SQ257_PATCH_REPORT.json
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
       - name: Final V257 acceptance gates
         shell: bash
@@ -244,6 +247,8 @@ jobs:
           test -s "$R/SurveyQuant_v1.0.257_FREE_ANDROID.apk"
           test -s "$R/SHA256SUMS.txt"
           grep -q '"result": "PASS"' "$R/SQ257_PATCH_REPORT.json"
+          grep -q '"result": "PASS"' "$R/apk-preservation-regression.log"
+          grep -Eq "versionCode='257'.*versionName='1\\.0\\.257'" "$R/v257-unsigned-badging.txt"
           grep -q 'PASS: V257 HTML UI controls' "$R/html-integration.log"
           grep -q '"result":"PASS"' "$R/earthworks-regression.log"
           grep -q 'Verified using v1 scheme (JAR signing): true' "$R/apk-signature-verification.txt"
@@ -254,7 +259,21 @@ jobs:
           grep -Eq '^SQ257_API35=PASS PID=[0-9]+ VERSION=257$' "$R/android15/status-v257.txt"
           grep -q '^PASS: V256 installed and updated in place to V257;' "$R/android15/test-result.txt"
           if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v257.txt"; then echo 'FAIL: fatal Android exception after V257 update'; exit 1; fi
-          echo 'ACCEPTED: shared E/N preview frame, cursor zoom, CAD entities, 20 drawn point-symbol choices, APK payload preservation, release signature and Android 15 in-place update all passed.'
+          echo 'ACCEPTED: shared E/N preview frame, cursor zoom, CAD entities, 20 drawn point-symbol choices, binary manifest patch, 666 preserved APK payload entries, release signature and Android 15 in-place update all passed.'
+
+      - name: Upload accepted signed V257 APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.257-FREE-ANDROID-APK-ACCEPTED
+          path: |
+            ${{ runner.temp }}/sq257-release/SurveyQuant_v1.0.257_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq257-release/README_V257_AR.md
+            ${{ runner.temp }}/sq257-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq257-release/v257-badging.txt
+            ${{ runner.temp }}/sq257-release/apk-signature-verification.txt
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Publish immutable V257 GitHub release
         if: success()
