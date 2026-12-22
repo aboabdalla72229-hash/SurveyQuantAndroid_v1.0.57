@@ -53,7 +53,7 @@ jobs:
             SQ256_VERIFY_APK_PRESERVATION.py SQ256_HTML_INTEGRATION_TEST.py
             SQ256_EXTRACT_MODULE.py SQ256_EARTHWORKS_TEST.js SQ256_JOB88_PARSER_TEST.js
             SQ256_MAKE_HARNESS.py SQ256_BROWSER_TEST.py SQ256_PROJECTION_SCREEN_TEST.py
-            SQ256_ANDROID15_TEST.sh README_V256_AR.md
+            SQ256_ANDROID15_TEST.sh SQ256_ANDROID15_TEST_REGRESSION.py README_V256_AR.md
           )
           for f in "${required[@]}"; do
             test -s "$SRC/$f" || { echo "ERROR: missing package member $f"; exit 1; }
@@ -135,8 +135,12 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd "$SQ256_PACKAGE_DIR"
-          python3 -m py_compile SQ254_PATCH_HTML.py SQ255_PATCH_HTML.py SQ255_PROJECTION_SCREEN.py SQ256_PATCH_HTML.py SQ256_PATCH_APK.py SQ256_VERIFY_APK_PRESERVATION.py SQ256_HTML_INTEGRATION_TEST.py SQ256_EXTRACT_MODULE.py SQ256_MAKE_HARNESS.py SQ256_BROWSER_TEST.py SQ256_PROJECTION_SCREEN_TEST.py
+          python3 -m py_compile SQ254_PATCH_HTML.py SQ255_PATCH_HTML.py SQ255_PROJECTION_SCREEN.py SQ256_PATCH_HTML.py SQ256_PATCH_APK.py SQ256_VERIFY_APK_PRESERVATION.py SQ256_HTML_INTEGRATION_TEST.py SQ256_EXTRACT_MODULE.py SQ256_MAKE_HARNESS.py SQ256_BROWSER_TEST.py SQ256_PROJECTION_SCREEN_TEST.py SQ256_ANDROID15_TEST_REGRESSION.py
           bash -n SQ256_ANDROID15_TEST.sh
+          grep -Fq 'am start -W -n' SQ256_ANDROID15_TEST.sh
+          grep -Fq 'pidof "$PACKAGE"' SQ256_ANDROID15_TEST.sh
+          grep -Fq 'SQ256_API35=PASS PID=' SQ256_ANDROID15_TEST.sh
+          python3 SQ256_ANDROID15_TEST_REGRESSION.py SQ256_ANDROID15_TEST.sh | tee "$RUNNER_TEMP/sq256-release/android15-script-regression.log"
           python3 SQ255_PATCH_HTML.py --base-patcher "$SQ256_PACKAGE_DIR/SQ254_PATCH_HTML.py" --base-html "$RUNNER_TEMP/sq256-build/index-v253.html" --output-html "$RUNNER_TEMP/sq256-build/index-v255.html"
           python3 SQ255_PROJECTION_SCREEN.py --html "$RUNNER_TEMP/sq256-build/index-v255.html" --output "$RUNNER_TEMP/sq256-build/index-v255-projection.html"
           python3 SQ256_PATCH_HTML.py --html "$RUNNER_TEMP/sq256-build/index-v255-projection.html" --output "$RUNNER_TEMP/sq256-build/index-v256.html"
@@ -241,6 +245,19 @@ jobs:
           test -w /dev/kvm
           echo 'PASS: current runner user can read and write /dev/kvm.'
 
+      - name: Start ADB server before creating the Android 15 emulator
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          adb version
+          adb kill-server || true
+          adb start-server
+          adb devices -l
+          test -c /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+          echo 'PASS: ADB server is ready and KVM device permissions are active.'
+
       - name: Install V253 and update to V256 on Android 15 API 35
         id: android15-emulator
         uses: reactivecircus/android-emulator-runner@v2
@@ -253,7 +270,7 @@ jobs:
           cores: 2
           ram-size: 3072M
           heap-size: 512M
-          emulator-boot-timeout: 900
+          emulator-boot-timeout: 300
           disable-linux-hw-accel: false
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
@@ -289,6 +306,7 @@ jobs:
           grep -q 'PASS: independent Surface 0/Surface 1 TIN creation' "$R/earthworks-regression.log"
           grep -q '"result": "PASS"' "$R/job-jop-parser-regression.log"
           grep -q 'PASS: Project 7 board preview' "$R/projection-screen-regression.log"
+          grep -q 'PASS: Android 15 shell-test regression' "$R/android15-script-regression.log"
           grep -q '"total": 100' "$R/browser-command-regression.log"
           grep -q '"page_errors": \[\]' "$R/browser-command-regression.log"
           grep -q '"result": "PASS"' "$R/preservation-check.log"
@@ -318,6 +336,7 @@ jobs:
             ${{ runner.temp }}/sq256-release/job-jop-parser-regression.log
             ${{ runner.temp }}/sq256-release/browser-command-regression.log
             ${{ runner.temp }}/sq256-release/projection-screen-regression.log
+            ${{ runner.temp }}/sq256-release/android15-script-regression.log
             ${{ runner.temp }}/sq256-release/apk-signature-verification.txt
             ${{ runner.temp }}/sq256-release/v253-badging.txt
             ${{ runner.temp }}/sq256-release/v256-badging.txt
