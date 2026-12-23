@@ -506,6 +506,44 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
           script: bash "$RUNNER_TEMP/SQ260_ANDROID15_TEST_FIXED.sh" "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.230_OLD.apk" "$RUNNER_TEMP/sq260-build/SurveyQuant_v1.0.259_BASE.apk" "$RUNNER_TEMP/sq260-release/SurveyQuant_v1.0.260_FREE_ANDROID.apk" "$RUNNER_TEMP/sq260-release/android15"
 
+      - name: Prepare Bash-only Android 16 startup test
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/SQ260_ANDROID16_STARTUP_SMOKE.sh" <<'SQ260_ANDROID16_TEST'
+          set -Eeuo pipefail
+          R="$RUNNER_TEMP/sq260-release"
+          APK="$R/SurveyQuant_v1.0.260_FREE_ANDROID.apk"
+          mkdir -p "$R/android16"
+          adb wait-for-device
+          adb shell getprop sys.boot_completed | tr -d '\r' | grep -qx '1'
+          adb install -r "$APK" 2>&1 | tee "$R/android16/install.txt"
+          grep -q 'Success' "$R/android16/install.txt"
+          adb shell dumpsys package com.surveyquant.app > "$R/android16/package.txt"
+          grep -q 'versionCode=260' "$R/android16/package.txt"
+          COMPONENT="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.surveyquant.app | tr -d '\r' | grep '^com\.surveyquant\.app/' | tail -n 1)"
+          test -n "$COMPONENT"
+          adb shell am force-stop com.surveyquant.app
+          adb shell am start -W -n "$COMPONENT" > "$R/android16/launch.txt" 2>&1
+          grep -q '^Status: ok' "$R/android16/launch.txt"
+          grep -Eq '^Activity: com\.surveyquant\.app/(.*\.)?MainActivity$' "$R/android16/launch.txt"
+          PID=''
+          for attempt in $(seq 1 45); do
+            PID="$(adb shell pidof com.surveyquant.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+            [[ -n "$PID" ]] && break
+            sleep 1
+          done
+          test -n "$PID" || { adb logcat -d -v threadtime > "$R/android16/logcat-failure.txt"; echo 'FAIL: API 36 app process did not start'; exit 1; }
+          sleep 3
+          PID_AFTER="$(adb shell pidof com.surveyquant.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+          test -n "$PID_AFTER" || { adb logcat -d -v threadtime > "$R/android16/logcat-failure.txt"; echo 'FAIL: API 36 app process exited'; exit 1; }
+          adb logcat -d -v threadtime > "$R/android16/logcat.txt"
+          if grep -q 'FATAL EXCEPTION' "$R/android16/logcat.txt"; then echo 'FAIL: API 36 fatal exception'; exit 1; fi
+          printf 'SQ260_API36=PASS PID=%s VERSION=260\n' "$PID_AFTER" | tee "$R/android16/status.txt"
+          SQ260_ANDROID16_TEST
+          bash -n "$RUNNER_TEMP/SQ260_ANDROID16_STARTUP_SMOKE.sh"
+          echo 'PASS: Android 16 test is a syntax-checked Bash script.'
+
       - name: Install and launch V260 on Android 16 API 36 (ARM native bridge)
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -521,36 +559,7 @@ jobs:
           disable-linux-hw-accel: false
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics
-          script: |
-            set -Eeuo pipefail
-            R="$RUNNER_TEMP/sq260-release"
-            APK="$R/SurveyQuant_v1.0.260_FREE_ANDROID.apk"
-            mkdir -p "$R/android16"
-            adb wait-for-device
-            adb shell getprop sys.boot_completed | tr -d '\r' | grep -qx '1'
-            adb install -r "$APK" 2>&1 | tee "$R/android16/install.txt"
-            grep -q 'Success' "$R/android16/install.txt"
-            adb shell dumpsys package com.surveyquant.app > "$R/android16/package.txt"
-            grep -q 'versionCode=260' "$R/android16/package.txt"
-            COMPONENT="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.surveyquant.app | tr -d '\r' | grep '^com\.surveyquant\.app/' | tail -n 1)"
-            test -n "$COMPONENT"
-            adb shell am force-stop com.surveyquant.app
-            adb shell am start -W -n "$COMPONENT" > "$R/android16/launch.txt" 2>&1
-            grep -q '^Status: ok' "$R/android16/launch.txt"
-            grep -Eq '^Activity: com\.surveyquant\.app/(.*\.)?MainActivity$' "$R/android16/launch.txt"
-            PID=''
-            for attempt in $(seq 1 45); do
-              PID="$(adb shell pidof com.surveyquant.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
-              [[ -n "$PID" ]] && break
-              sleep 1
-            done
-            test -n "$PID" || { adb logcat -d -v threadtime > "$R/android16/logcat-failure.txt"; echo 'FAIL: API 36 app process did not start'; exit 1; }
-            sleep 3
-            PID_AFTER="$(adb shell pidof com.surveyquant.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
-            test -n "$PID_AFTER" || { adb logcat -d -v threadtime > "$R/android16/logcat-failure.txt"; echo 'FAIL: API 36 app process exited'; exit 1; }
-            adb logcat -d -v threadtime > "$R/android16/logcat.txt"
-            if grep -q 'FATAL EXCEPTION' "$R/android16/logcat.txt"; then echo 'FAIL: API 36 fatal exception'; exit 1; fi
-            printf 'SQ260_API36=PASS PID=%s VERSION=260\n' "$PID_AFTER" | tee "$R/android16/status.txt"
+          script: bash "$RUNNER_TEMP/SQ260_ANDROID16_STARTUP_SMOKE.sh"
 
       - name: Upload V260 diagnostics
         if: always()
