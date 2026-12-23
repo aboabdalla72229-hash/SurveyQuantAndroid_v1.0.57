@@ -27,6 +27,7 @@ jobs:
       SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
       SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
       V260_RUN_ID: "51278470556"
+      V260_APK_SHA256: "3600345a4ba62a69270d40e2e14de9badfe15c2276f54c7211be1f7be90f6c4b"
       RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
 
     steps:
@@ -45,13 +46,14 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install APKTool and Android build tools
+      - name: Install ZIP tools and Android build tools
         shell: bash
         run: |
           set -Eeuo pipefail
           sudo apt-get update
-          sudo apt-get install -y apktool unzip zip
-          command -v apktool
+          sudo apt-get install -y unzip zip
+          command -v unzip
+          command -v zip
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
           test -x "$SDKMANAGER"
@@ -84,11 +86,12 @@ jobs:
           BASE_APK="$RUNNER_TEMP/sq262-base/SurveyQuant_v1.0.260_FREE_ANDROID.apk"
           test -s "$PACKAGE" || { echo 'ERROR: Upload SurveyQuant_V262_Targeted_Fixes.zip to the repository root.' >&2; exit 1; }
           test -s "$BASE_APK" || { echo 'ERROR: accepted V260 base APK was not downloaded.' >&2; exit 1; }
+          echo "$V260_APK_SHA256  $BASE_APK" | sha256sum -c -
           unzip -tq "$PACKAGE"
           mkdir -p "$RUNNER_TEMP/sq262-src" "$RUNNER_TEMP/sq262-build" "$RUNNER_TEMP/sq262-release"
           unzip -oq "$PACKAGE" -d "$RUNNER_TEMP/sq262-src"
           SRC="$RUNNER_TEMP/sq262-src"
-          for f in SurveyQuant_V262_index.html dxf-parser.js xlsx.full.min.js SQ262_PROJECT1.js SQ262_PROJECT7.js SQ262_REGRESSION_TEST.js README_V262_AR.md; do
+          for f in SurveyQuant_V262_index.html dxf-parser.js xlsx.full.min.js SQ262_PROJECT1.js SQ262_PROJECT7.js SQ262_REGRESSION_TEST.js SQ262_PATCH_APK.py README_V262_AR.md; do
             test -s "$SRC/$f" || { echo "ERROR: V262 package is missing $f" >&2; exit 1; }
           done
           cp "$BASE_APK" "$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.260_BASE.apk"
@@ -110,42 +113,32 @@ jobs:
           grep -q '"result": "PASS"' "$RUNNER_TEMP/sq262-release/regression-v262.json"
           grep -q '"checks": 23' "$RUNNER_TEMP/sq262-release/regression-v262.json"
 
-      - name: Decode V260 APK and replace only the WebView app assets
+      - name: Patch V260 APK assets and binary manifest directly
         shell: bash
         run: |
           set -Eeuo pipefail
           SRC="$RUNNER_TEMP/sq262-src"
           BASE="$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.260_BASE.apk"
-          DECODED="$RUNNER_TEMP/sq262-build/decoded"
-          apktool d -f -s "$BASE" -o "$DECODED" > "$RUNNER_TEMP/sq262-release/apktool-decode.log"
-          test -s "$DECODED/AndroidManifest.xml"
-          test -d "$DECODED/assets"
-          cp "$SRC/SurveyQuant_V262_index.html" "$DECODED/assets/index.html"
-          cp "$SRC/dxf-parser.js" "$DECODED/assets/dxf-parser.js"
-          cp "$SRC/xlsx.full.min.js" "$DECODED/assets/xlsx.full.min.js"
-          python3 - "$DECODED/AndroidManifest.xml" <<'PY'
-          import sys
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-          p = Path(sys.argv[1])
-          ns = 'http://schemas.android.com/apk/res/android'
-          ET.register_namespace('android', ns)
-          tree = ET.parse(p)
-          root = tree.getroot()
-          old_code = root.get('{%s}versionCode' % ns)
-          old_name = root.get('{%s}versionName' % ns)
-          if old_code != '260' or old_name != '1.0.260':
-              raise SystemExit(f'FAIL: unexpected base manifest versionCode={old_code!r}, versionName={old_name!r}')
-          root.set('{%s}versionCode' % ns, '262')
-          root.set('{%s}versionName' % ns, '1.0.262')
-          tree.write(p, encoding='utf-8', xml_declaration=True)
-          print('PASS: Android manifest version advanced 260 -> 262')
-          PY
-          grep -Fq '1.0.262' "$DECODED/AndroidManifest.xml"
-          sha256sum "$DECODED/assets/index.html" "$DECODED/assets/dxf-parser.js" "$DECODED/assets/xlsx.full.min.js" > "$RUNNER_TEMP/sq262-release/input-assets.sha256"
-          echo 'PASS: only index.html and the two existing local JS libraries were replaced; Android source, native libraries and other projects were retained.'
+          UNSIGNED="$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.262_UNSIGNED.apk"
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          python3 -m py_compile "$SRC/SQ262_PATCH_APK.py"
+          python3 "$SRC/SQ262_PATCH_APK.py" \
+            --base-apk "$BASE" \
+            --index-html "$SRC/SurveyQuant_V262_index.html" \
+            --dxf-parser "$SRC/dxf-parser.js" \
+            --xlsx "$SRC/xlsx.full.min.js" \
+            --output-apk "$UNSIGNED" \
+            --report "$RUNNER_TEMP/sq262-release/SQ262_PATCH_REPORT.json" \
+            | tee "$RUNNER_TEMP/sq262-release/apk-binary-patch.log"
+          test -s "$UNSIGNED"
+          unzip -tq "$UNSIGNED"
+          "$SDK_BUILD/aapt" dump badging "$UNSIGNED" > "$RUNNER_TEMP/sq262-release/v262-unsigned-badging.txt"
+          grep -Eq "versionCode='262'.*versionName='1\.0\.262'" "$RUNNER_TEMP/sq262-release/v262-unsigned-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq262-release/v262-unsigned-badging.txt"
+          for f in index.html dxf-parser.js xlsx.full.min.js; do sha256sum "$SRC/$([ "$f" = index.html ] && echo SurveyQuant_V262_index.html || echo "$f")"; done > "$RUNNER_TEMP/sq262-release/input-assets.sha256"
+          echo 'PASS: direct binary manifest patch; APK payload preserved; only AndroidManifest.xml and the three existing WebView assets changed.'
 
-      - name: Rebuild, align and sign V262
+      - name: Align, sign and validate V262
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -153,13 +146,11 @@ jobs:
             if [[ -z "${!name:-}" ]]; then echo "ERROR: missing required GitHub secret $name" >&2; exit 1; fi
           done
           SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
-          DECODED="$RUNNER_TEMP/sq262-build/decoded"
           UNSIGNED="$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.262_UNSIGNED.apk"
           ALIGNED="$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.262_ALIGNED.apk"
           FINAL="$RUNNER_TEMP/sq262-release/SurveyQuant_v1.0.262_FREE_ANDROID.apk"
           STORE="$RUNNER_TEMP/surveyquant-release.jks"
-          apktool b "$DECODED" -o "$UNSIGNED" > "$RUNNER_TEMP/sq262-release/apktool-build.log"
-          test -s "$UNSIGNED"
+          test -s "$UNSIGNED" || { echo 'ERROR: direct binary patcher did not create unsigned APK.' >&2; exit 1; }
           unzip -tq "$UNSIGNED"
           printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
           test -s "$STORE"
@@ -192,7 +183,9 @@ jobs:
           # Verify the packaged assets are byte-identical to the V262 source package.
           for f in index.html dxf-parser.js xlsx.full.min.js; do
             unzip -p "$FINAL" "assets/$f" | sha256sum | awk '{print $1}' > "$RUNNER_TEMP/sq262-release/actual-$f.sha256"
-            sha256sum "$DECODED/assets/$f" | awk '{print $1}' > "$RUNNER_TEMP/sq262-release/expected-$f.sha256"
+            SOURCE_FILE="$RUNNER_TEMP/sq262-src/$f"
+            [[ "$f" == "index.html" ]] && SOURCE_FILE="$RUNNER_TEMP/sq262-src/SurveyQuant_V262_index.html"
+            sha256sum "$SOURCE_FILE" | awk '{print $1}' > "$RUNNER_TEMP/sq262-release/expected-$f.sha256"
             diff -u "$RUNNER_TEMP/sq262-release/expected-$f.sha256" "$RUNNER_TEMP/sq262-release/actual-$f.sha256"
           done
           (cd "$RUNNER_TEMP/sq262-release" && sha256sum SurveyQuant_v1.0.262_FREE_ANDROID.apk > SHA256SUMS.txt)
@@ -287,8 +280,9 @@ jobs:
           path: |
             ${{ runner.temp }}/sq262-release/README_V262_AR.md
             ${{ runner.temp }}/sq262-release/regression-v262.json
-            ${{ runner.temp }}/sq262-release/apktool-decode.log
-            ${{ runner.temp }}/sq262-release/apktool-build.log
+            ${{ runner.temp }}/sq262-release/apk-binary-patch.log
+            ${{ runner.temp }}/sq262-release/SQ262_PATCH_REPORT.json
+            ${{ runner.temp }}/sq262-release/v262-unsigned-badging.txt
             ${{ runner.temp }}/sq262-release/apk-signature-verification.txt
             ${{ runner.temp }}/sq262-release/v262-badging.txt
             ${{ runner.temp }}/sq262-release/v262-apk-entries.txt
