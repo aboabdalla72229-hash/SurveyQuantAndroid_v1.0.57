@@ -8,8 +8,7 @@ on:
     paths:
       - '.github/workflows/build-v264-dwg-webview-fallback.yml'
       - 'build-v264-dwg-webview-fallback.yml'
-      - 'SQ264_PATCH_APK.py'
-      - 'SQ264_REGRESSION_TEST.js'
+      - 'SQ264_V264_UPLOAD_KIT.zip'
 
 permissions:
   actions: read
@@ -78,6 +77,33 @@ jobs:
             test -x "$SDK_ROOT/build-tools/35.0.0/$tool"
           done
 
+      - name: Restore V264 patch tools from checked-in upload kit
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          KIT="$GITHUB_WORKSPACE/SQ264_V264_UPLOAD_KIT.zip"
+          test -s "$KIT" || { echo "ERROR: missing checked-in V264 upload kit: $KIT" >&2; exit 1; }
+          unzip -tq "$KIT"
+          LIST="$RUNNER_TEMP/sq264-kit-entries.txt"
+          unzip -Z1 "$KIT" > "$LIST"
+          for entry in SQ264_PATCH_APK.py SQ264_REGRESSION_TEST.js; do
+            COUNT="$(grep -Fxc "$entry" "$LIST" || true)"
+            [[ "$COUNT" == "1" ]] || { echo "ERROR: expected exactly one $entry inside $KIT; found $COUNT" >&2; exit 1; }
+          done
+          TMP="$RUNNER_TEMP/sq264-kit-extract"
+          rm -rf "$TMP"
+          mkdir -p "$TMP"
+          unzip -p "$KIT" SQ264_PATCH_APK.py > "$TMP/SQ264_PATCH_APK.py"
+          unzip -p "$KIT" SQ264_REGRESSION_TEST.js > "$TMP/SQ264_REGRESSION_TEST.js"
+          test -s "$TMP/SQ264_PATCH_APK.py"
+          test -s "$TMP/SQ264_REGRESSION_TEST.js"
+          python3 -m py_compile "$TMP/SQ264_PATCH_APK.py"
+          node --check "$TMP/SQ264_REGRESSION_TEST.js"
+          install -m 0644 "$TMP/SQ264_PATCH_APK.py" "$GITHUB_WORKSPACE/SQ264_PATCH_APK.py"
+          install -m 0644 "$TMP/SQ264_REGRESSION_TEST.js" "$GITHUB_WORKSPACE/SQ264_REGRESSION_TEST.js"
+          sha256sum "$KIT" "$GITHUB_WORKSPACE/SQ264_PATCH_APK.py" "$GITHUB_WORKSPACE/SQ264_REGRESSION_TEST.js"
+          echo "PASS: V264 patch and regression tools extracted and syntax-checked from the repository upload kit."
+
       - name: Download the immutable published V263 base APK
         shell: bash
         run: |
@@ -126,7 +152,7 @@ jobs:
           for abi in arm64-v8a armeabi-v7a; do
             grep -Eq "^lib/${abi}/[^/]+\.so$" "$RUNNER_TEMP/sq264-release/v264-unsigned-entries.txt"
           done
-          cat > "$RUNNER_TEMP/sq264-release/README_V264_AR.md" <<'EOF'
+          cat > "$RUNNER_TEMP/sq264-release/README_V264_AR.md" <<'README_V264'
           SurveyQuant v1.0.264
 
           - إصلاح مسار DWG: يبدأ التطبيق بعامل القراءة عند توفره، ويستخدم قارئ LibreDWG الداخلي إذا تعذر على Android WebView إنشاء عامل DWG.
@@ -136,7 +162,7 @@ jobs:
           - الحد الأدنى Android 5.0 (API 21)، وجرى إعداد اختبار ترقية على Android 15 (API 35).
 
           ملاحظة الاختبار: اختبارات JavaScript والمحاكاة والتحقق من التوقيع والترقية لا تستبدل اختبار ملف DWG الفعلي على هاتف المستخدم؛ لم تتوفر لوحة DWG الأصلية المرفقة هنا كملف للاختبار.
-          EOF
+          README_V264
           echo 'PASS: V264 source patch, Android manifest identity, version contract, WebView fallback paths and asset inventory.'
 
       - name: Align and sign V264 with the original release certificate
