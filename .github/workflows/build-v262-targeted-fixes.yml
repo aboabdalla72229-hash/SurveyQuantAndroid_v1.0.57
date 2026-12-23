@@ -255,6 +255,24 @@ jobs:
           bash -n "$RUNNER_TEMP/SQ262_ANDROID15_TEST.sh"
           echo 'PASS: Android 15 in-place upgrade smoke test script syntax checked.'
 
+      - name: Enable KVM permissions for Android 15 emulator
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -e /dev/kvm ]]; then
+            echo 'ERROR: /dev/kvm is missing; cannot run Android 15 emulator on this GitHub runner.' >&2
+            exit 1
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 0666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          adb kill-server || true
+          adb start-server
+          adb devices -l
+          echo 'PASS: KVM and ADB are ready for the Android 15 emulator.'
+
       - name: Install V260 then update to V262 on Android 15 API 35
         uses: reactivecircus/android-emulator-runner@v2
         with:
