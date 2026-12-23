@@ -1,0 +1,342 @@
+name: Build SurveyQuant v1.0.262 - Targeted Projects 1 and 7
+run-name: SurveyQuant V262 - Earthworks layer-reader fix and in-screen CAD projection
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SurveyQuant_V262_Targeted_Fixes.zip"
+      - ".github/workflows/build-v262-targeted-fixes.yml"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: surveyquant-v262-targeted-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SURVEYQUANT_KEYSTORE_PASSWORD: ${{ secrets.SURVEYQUANT_KEYSTORE_PASSWORD }}
+      SURVEYQUANT_KEY_ALIAS: ${{ secrets.SURVEYQUANT_KEY_ALIAS }}
+      SURVEYQUANT_KEY_PASSWORD: ${{ secrets.SURVEYQUANT_KEY_PASSWORD }}
+      SURVEYQUANT_KEYSTORE_BASE64: ${{ secrets.SURVEYQUANT_KEYSTORE_BASE64 }}
+      V260_RUN_ID: "51278470556"
+      RELEASE_CERT_SHA256: "cdab7923c51a49bb1aea3512765960be5a52f0cf5748a4c9697923b5a95eb60f"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java, Python and Node
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install APKTool and Android build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y apktool unzip zip
+          command -v apktool
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          { echo "ANDROID_HOME=$SDK_ROOT"; echo "ANDROID_SDK_ROOT=$SDK_ROOT"; } >> "$GITHUB_ENV"
+          { echo "$SDK_ROOT/platform-tools"; echo "$SDK_ROOT/build-tools/35.0.0"; } >> "$GITHUB_PATH"
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -e
+          test "$LICENSE_STATUS" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
+          test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+
+      - name: Download the exact accepted V260 base APK
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.260-FREE-ANDROID-APK-ACCEPTED
+          repository: ${{ github.repository }}
+          run-id: "51278470556"
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq262-base
+
+      - name: Verify V262 source package and prepare test workspace
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PACKAGE="$GITHUB_WORKSPACE/SurveyQuant_V262_Targeted_Fixes.zip"
+          BASE_APK="$RUNNER_TEMP/sq262-base/SurveyQuant_v1.0.260_FREE_ANDROID.apk"
+          test -s "$PACKAGE" || { echo 'ERROR: Upload SurveyQuant_V262_Targeted_Fixes.zip to the repository root.' >&2; exit 1; }
+          test -s "$BASE_APK" || { echo 'ERROR: accepted V260 base APK was not downloaded.' >&2; exit 1; }
+          unzip -tq "$PACKAGE"
+          mkdir -p "$RUNNER_TEMP/sq262-src" "$RUNNER_TEMP/sq262-build" "$RUNNER_TEMP/sq262-release"
+          unzip -oq "$PACKAGE" -d "$RUNNER_TEMP/sq262-src"
+          SRC="$RUNNER_TEMP/sq262-src"
+          for f in SurveyQuant_V262_index.html dxf-parser.js xlsx.full.min.js SQ262_PROJECT1.js SQ262_PROJECT7.js SQ262_REGRESSION_TEST.js README_V262_AR.md; do
+            test -s "$SRC/$f" || { echo "ERROR: V262 package is missing $f" >&2; exit 1; }
+          done
+          cp "$BASE_APK" "$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.260_BASE.apk"
+          cp "$SRC/README_V262_AR.md" "$RUNNER_TEMP/sq262-release/README_V262_AR.md"
+          echo 'PASS: V262 package and accepted V260 base APK are present.'
+
+      - name: Run V262 project regression tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SRC="$RUNNER_TEMP/sq262-src"
+          node --check "$SRC/SQ262_PROJECT1.js"
+          node --check "$SRC/SQ262_PROJECT7.js"
+          node --check "$SRC/dxf-parser.js"
+          # The supplied regression script uses /mnt/data paths for local use.
+          # Rewrite only those test paths to this runner's isolated workspace.
+          sed "s|/mnt/data|$SRC|g" "$SRC/SQ262_REGRESSION_TEST.js" > "$RUNNER_TEMP/sq262-src/SQ262_REGRESSION_TEST_CI.js"
+          node "$RUNNER_TEMP/sq262-src/SQ262_REGRESSION_TEST_CI.js" | tee "$RUNNER_TEMP/sq262-release/regression-v262.json"
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq262-release/regression-v262.json"
+          grep -q '"checks": 23' "$RUNNER_TEMP/sq262-release/regression-v262.json"
+
+      - name: Decode V260 APK and replace only the WebView app assets
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SRC="$RUNNER_TEMP/sq262-src"
+          BASE="$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.260_BASE.apk"
+          DECODED="$RUNNER_TEMP/sq262-build/decoded"
+          apktool d -f -s "$BASE" -o "$DECODED" > "$RUNNER_TEMP/sq262-release/apktool-decode.log"
+          test -s "$DECODED/AndroidManifest.xml"
+          test -d "$DECODED/assets"
+          cp "$SRC/SurveyQuant_V262_index.html" "$DECODED/assets/index.html"
+          cp "$SRC/dxf-parser.js" "$DECODED/assets/dxf-parser.js"
+          cp "$SRC/xlsx.full.min.js" "$DECODED/assets/xlsx.full.min.js"
+          python3 - "$DECODED/AndroidManifest.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          ns = 'http://schemas.android.com/apk/res/android'
+          ET.register_namespace('android', ns)
+          tree = ET.parse(p)
+          root = tree.getroot()
+          old_code = root.get('{%s}versionCode' % ns)
+          old_name = root.get('{%s}versionName' % ns)
+          if old_code != '260' or old_name != '1.0.260':
+              raise SystemExit(f'FAIL: unexpected base manifest versionCode={old_code!r}, versionName={old_name!r}')
+          root.set('{%s}versionCode' % ns, '262')
+          root.set('{%s}versionName' % ns, '1.0.262')
+          tree.write(p, encoding='utf-8', xml_declaration=True)
+          print('PASS: Android manifest version advanced 260 -> 262')
+          PY
+          grep -Fq '1.0.262' "$DECODED/AndroidManifest.xml"
+          sha256sum "$DECODED/assets/index.html" "$DECODED/assets/dxf-parser.js" "$DECODED/assets/xlsx.full.min.js" > "$RUNNER_TEMP/sq262-release/input-assets.sha256"
+          echo 'PASS: only index.html and the two existing local JS libraries were replaced; Android source, native libraries and other projects were retained.'
+
+      - name: Rebuild, align and sign V262
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then echo "ERROR: missing required GitHub secret $name" >&2; exit 1; fi
+          done
+          SDK_BUILD="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          DECODED="$RUNNER_TEMP/sq262-build/decoded"
+          UNSIGNED="$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.262_UNSIGNED.apk"
+          ALIGNED="$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.262_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq262-release/SurveyQuant_v1.0.262_FREE_ANDROID.apk"
+          STORE="$RUNNER_TEMP/surveyquant-release.jks"
+          apktool b "$DECODED" -o "$UNSIGNED" > "$RUNNER_TEMP/sq262-release/apktool-build.log"
+          test -s "$UNSIGNED"
+          unzip -tq "$UNSIGNED"
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          "$SDK_BUILD/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" \
+            --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "$FINAL" "$ALIGNED"
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RUNNER_TEMP/sq262-release/apk-signature-verification.txt" 2>&1
+          grep -q 'Verified using v1 scheme (JAR signing): true' "$RUNNER_TEMP/sq262-release/apk-signature-verification.txt"
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/sq262-release/apk-signature-verification.txt"
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/sq262-release/apk-signature-verification.txt"
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          test "$NEW_CERT" = "$RELEASE_CERT_SHA256"
+          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq262-release/v262-badging.txt"
+          grep -Eq "versionCode='262'.*versionName='1\\.0\\.262'" "$RUNNER_TEMP/sq262-release/v262-badging.txt"
+          grep -q "package: name='com.surveyquant.app'" "$RUNNER_TEMP/sq262-release/v262-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq262-release/v262-badging.txt"
+          grep -q "targetSdkVersion:'33'" "$RUNNER_TEMP/sq262-release/v262-badging.txt"
+          unzip -Z1 "$FINAL" > "$RUNNER_TEMP/sq262-release/v262-apk-entries.txt"
+          for abi in arm64-v8a armeabi-v7a; do
+            grep -Eq "^lib/${abi}/[^/]+\\.so$" "$RUNNER_TEMP/sq262-release/v262-apk-entries.txt" || { echo "FAIL: missing native ABI $abi" >&2; exit 1; }
+          done
+          # Verify the packaged assets are byte-identical to the V262 source package.
+          for f in index.html dxf-parser.js xlsx.full.min.js; do
+            unzip -p "$FINAL" "assets/$f" | sha256sum | awk '{print $1}' > "$RUNNER_TEMP/sq262-release/actual-$f.sha256"
+            sha256sum "$DECODED/assets/$f" | awk '{print $1}' > "$RUNNER_TEMP/sq262-release/expected-$f.sha256"
+            diff -u "$RUNNER_TEMP/sq262-release/expected-$f.sha256" "$RUNNER_TEMP/sq262-release/actual-$f.sha256"
+          done
+          (cd "$RUNNER_TEMP/sq262-release" && sha256sum SurveyQuant_v1.0.262_FREE_ANDROID.apk > SHA256SUMS.txt)
+          rm -f "$STORE" "$ALIGNED"
+          echo 'PASS: V262 APK rebuilt, zipaligned, signed with the original certificate, versioned, and checked for API 21+, API 33 target and ARM64/ARMv7.'
+
+      - name: Prepare Android 15 in-place upgrade smoke test
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/SQ262_ANDROID15_TEST.sh" <<'SQ262_ANDROID15_TEST'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          OLD_APK="${1:?missing V260 base APK}"
+          NEW_APK="${2:?missing V262 APK}"
+          OUT="${3:?missing diagnostics folder}"
+          PKG='com.surveyquant.app'
+          DATA_DIR="/sdcard/Android/data/${PKG}/files"
+          SENTINEL="${DATA_DIR}/.sq262_upgrade_preservation_test"
+          TOKEN='SQ262_DATA_PRESERVED_20261223'
+          mkdir -p "$OUT"
+          fail(){ echo "FAIL: $*" >&2; adb logcat -d -v threadtime > "$OUT/logcat-failure.txt" 2>&1 || true; adb shell dumpsys package "$PKG" > "$OUT/package-failure.txt" 2>&1 || true; exit 1; }
+          assert_version(){ local expected="$1" label="$2"; adb shell dumpsys package "$PKG" > "$OUT/package-${label}.txt" 2>&1 || fail "cannot inspect package at $label"; grep -Eq "versionCode=${expected}([[:space:]]|$)" "$OUT/package-${label}.txt" || fail "expected versionCode=${expected} after $label"; }
+          grant_permissions(){
+            local sdk permission min max dump
+            sdk="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
+            for permission in 'android.permission.CAMERA:23:99' 'android.permission.READ_EXTERNAL_STORAGE:23:32' 'android.permission.WRITE_EXTERNAL_STORAGE:23:28' 'android.permission.POST_NOTIFICATIONS:33:99'; do
+              IFS=: read -r name min max <<< "$permission"
+              if (( sdk < min || sdk > max )); then continue; fi
+              dump="$(adb shell dumpsys package "$PKG" 2>/dev/null | tr -d '\r' || true)"
+              grep -Fq "$name" <<< "$dump" || continue
+              adb shell pm grant "$PKG" "$name" > "$OUT/grant-${name##*.}.txt" 2>&1 || fail "cannot grant $name"
+              dump="$(adb shell dumpsys package "$PKG" 2>/dev/null | tr -d '\r' || true)"
+              grep -F "$name" <<< "$dump" | grep -Eq 'granted=true' || fail "$name remains ungranted"
+            done
+          }
+          adb wait-for-device
+          for i in $(seq 1 90); do BOOT="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"; [[ "$BOOT" == '1' ]] && break; sleep 1; done
+          [[ "${BOOT:-}" == '1' ]] || fail 'Android 15 emulator did not finish booting'
+          adb install -r "$OLD_APK" > "$OUT/install-v260.txt" 2>&1 || fail 'install of V260 base failed'
+          grep -q 'Success' "$OUT/install-v260.txt" || fail 'Package Manager did not confirm V260 installation'
+          assert_version 260 v260
+          grant_permissions
+          adb shell "mkdir -p '$DATA_DIR' && printf '%s' '$TOKEN' > '$SENTINEL' && sync" || fail 'could not create app data sentinel'
+          adb install -r "$NEW_APK" > "$OUT/install-v262.txt" 2>&1 || fail 'in-place update to V262 failed'
+          grep -q 'Success' "$OUT/install-v262.txt" || fail 'Package Manager did not confirm V262 update'
+          assert_version 262 v262
+          ACTUAL="$(adb shell "cat '$SENTINEL'" 2>/dev/null | tr -d '\r' || true)"
+          [[ "$ACTUAL" == "$TOKEN" ]] || fail 'app-scoped data sentinel did not survive the update'
+          grant_permissions
+          COMPONENT="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PKG" 2>&1 | tr -d '\r' | awk -v prefix="${PKG}/" 'index($0,prefix)==1 {found=$0} END {print found}')"
+          [[ -n "$COMPONENT" ]] || fail 'no SurveyQuant launcher activity resolved'
+          adb logcat -c >/dev/null 2>&1 || true
+          adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
+          adb shell am start -W -n "$COMPONENT" > "$OUT/launch-v262.txt" 2>&1 || fail 'V262 launcher failed'
+          grep -Eq '^Status: ok([[:space:]]|$)' "$OUT/launch-v262.txt" || fail 'ActivityManager did not confirm app startup'
+          PID=''
+          for i in $(seq 1 45); do PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"; [[ -n "$PID" ]] && break; sleep 1; done
+          [[ -n "$PID" ]] || fail 'V262 app process did not start'
+          sleep 3
+          adb logcat -d -v threadtime > "$OUT/logcat-v262.txt" 2>&1 || fail 'could not collect V262 logcat'
+          grep -q 'FATAL EXCEPTION' "$OUT/logcat-v262.txt" && fail 'fatal Android exception during V262 startup'
+          printf 'SQ262_API35=PASS PID=%s VERSION=262\n' "$PID" | tee "$OUT/status.txt"
+          echo 'PASS: V260 installed, updated in place to V262, data preserved and app launched.' | tee "$OUT/test-result.txt"
+          SQ262_ANDROID15_TEST
+          chmod +x "$RUNNER_TEMP/SQ262_ANDROID15_TEST.sh"
+          bash -n "$RUNNER_TEMP/SQ262_ANDROID15_TEST.sh"
+          echo 'PASS: Android 15 in-place upgrade smoke test script syntax checked.'
+
+      - name: Install V260 then update to V262 on Android 15 API 35
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          force-avd-creation: true
+          cores: 2
+          ram-size: 3072M
+          heap-size: 512M
+          emulator-boot-timeout: 300
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
+          script: bash "$RUNNER_TEMP/SQ262_ANDROID15_TEST.sh" "$RUNNER_TEMP/sq262-build/SurveyQuant_v1.0.260_BASE.apk" "$RUNNER_TEMP/sq262-release/SurveyQuant_v1.0.262_FREE_ANDROID.apk" "$RUNNER_TEMP/sq262-release/android15"
+
+      - name: Upload V262 diagnostics even when a test fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.262-DIAGNOSTICS
+          path: |
+            ${{ runner.temp }}/sq262-release/README_V262_AR.md
+            ${{ runner.temp }}/sq262-release/regression-v262.json
+            ${{ runner.temp }}/sq262-release/apktool-decode.log
+            ${{ runner.temp }}/sq262-release/apktool-build.log
+            ${{ runner.temp }}/sq262-release/apk-signature-verification.txt
+            ${{ runner.temp }}/sq262-release/v262-badging.txt
+            ${{ runner.temp }}/sq262-release/v262-apk-entries.txt
+            ${{ runner.temp }}/sq262-release/input-assets.sha256
+            ${{ runner.temp }}/sq262-release/android15
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Final V262 acceptance gates
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          R="$RUNNER_TEMP/sq262-release"
+          test -s "$R/SurveyQuant_v1.0.262_FREE_ANDROID.apk"
+          test -s "$R/SHA256SUMS.txt"
+          grep -q '"result": "PASS"' "$R/regression-v262.json"
+          grep -q '^SQ262_API35=PASS .* VERSION=262$' "$R/android15/status.txt"
+          grep -q '^PASS: V260 installed, updated in place to V262, data preserved and app launched\.$' "$R/android15/test-result.txt"
+          grep -q "versionCode='262'.*versionName='1\\.0\\.262'" "$R/v262-badging.txt"
+          echo 'ACCEPTED: V262 source regressions, APK signature, manifest, native ABIs and Android 15 in-place upgrade test passed.'
+
+      - name: Upload accepted V262 APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.262-FREE-ANDROID-APK-ACCEPTED
+          path: |
+            ${{ runner.temp }}/sq262-release/SurveyQuant_v1.0.262_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq262-release/README_V262_AR.md
+            ${{ runner.temp }}/sq262-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq262-release/v262-badging.txt
+            ${{ runner.temp }}/sq262-release/apk-signature-verification.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish immutable V262 GitHub release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.262
+          name: SurveyQuant v1.0.262 - Targeted Earthworks and CAD Projection Fixes
+          body_path: ${{ runner.temp }}/sq262-release/README_V262_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            ${{ runner.temp }}/sq262-release/SurveyQuant_v1.0.262_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq262-release/README_V262_AR.md
+            ${{ runner.temp }}/sq262-release/SHA256SUMS.txt
