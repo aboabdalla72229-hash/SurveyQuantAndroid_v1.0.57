@@ -1,5 +1,5 @@
 name: Build and validate SurveyQuant v1.0.267
-run-name: SurveyQuant V267 - V263 CAD readers and PDF fidelity repair
+run-name: SurveyQuant V267 - V263 CAD reader worker helper fix
 
 on:
   workflow_dispatch:
@@ -220,6 +220,59 @@ jobs:
           test -s "$REPORT"
           unzip -tq "$UNSIGNED"
 
+          # V263 worker helper fix: SQ227 is exported through SurveyQuantV227,
+          # not as a direct global function. Resolve it from its actual namespace.
+          python3 - "$UNSIGNED" <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import sys
+          import zipfile
+
+          apk = pathlib.Path(sys.argv[1])
+          anchor = b"const helpers=cadReaderHelpers.map(name=>{const fn=root[name];"
+          replacement = (
+              b"const helpers=cadReaderHelpers.map(name=>{"
+              b"const exported=(name==='sq227AugmentProfileFromRawDxf'&&root.SurveyQuantV227)?root.SurveyQuantV227[name]:null;"
+              b"const fn=typeof exported==='function'?exported:root[name];"
+          )
+          temp = apk.with_name(apk.name + ".workerfix.tmp")
+          with zipfile.ZipFile(apk, "r") as source:
+              if source.namelist().count("assets/index.html") != 1:
+                  raise SystemExit("Expected exactly one assets/index.html in patched APK.")
+              html = source.read("assets/index.html")
+              if anchor in html:
+                  if html.count(anchor) != 1:
+                      raise SystemExit("Ambiguous V263 CAD worker helper initializer.")
+                  html = html.replace(anchor, replacement, 1)
+              elif not (replacement in html and b"root.SurveyQuantV227[name]" in html):
+                  raise SystemExit("V263 CAD worker helper initializer was not found; refusing an unsafe APK edit.")
+              if b"window.SurveyQuantV227={restoreDropFilesSettings,sq227AugmentProfileFromRawDxf" not in html:
+                  raise SystemExit("SQ227 helper export is missing from the app page.")
+              if b"root.SurveyQuantV227[name]" not in html:
+                  raise SystemExit("SQ227 worker resolver did not survive the patch.")
+              infos = source.infolist()
+              with zipfile.ZipFile(temp, "w") as target:
+                  target.comment = source.comment
+                  for info in infos:
+                      with source.open(info, "r") as src_stream:
+                          with target.open(info, "w") as dst_stream:
+                              if info.filename == "assets/index.html":
+                                  dst_stream.write(html)
+                              else:
+                                  shutil.copyfileobj(src_stream, dst_stream, length=1024 * 1024)
+          os.replace(temp, apk)
+          with zipfile.ZipFile(apk, "r") as check:
+              bad = check.testzip()
+              if bad:
+                  raise SystemExit("APK ZIP integrity check failed at " + bad)
+              final_html = check.read("assets/index.html")
+          if b"root.SurveyQuantV227[name]" not in final_html:
+              raise SystemExit("Final APK is missing the SQ227 worker resolver.")
+          print("PASS: SQ227 CAD helper resolves from SurveyQuantV227 before worker creation.")
+          print("PASS: all other APK entry contents are preserved byte-for-byte.")
+          PY
+
           unzip -p "$UNSIGNED" assets/index.html \
             > "$RUNNER_TEMP/sq267-test/index.html"
           unzip -p "$UNSIGNED" assets/dxf-parser.js \
@@ -232,12 +285,13 @@ jobs:
           node SQ267_CAD_DXF_SMOKE.js "$RUNNER_TEMP/sq267-test/dxf-parser.js" \
             | tee "$RUNNER_TEMP/sq267-release/dxf-smoke-v267.log"
 
-          python3 - "$REPORT" <<'PY'
+          python3 - "$REPORT" "$RUNNER_TEMP/sq267-test/index.html" <<'PY'
           import json
           import pathlib
           import sys
 
           report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          html = pathlib.Path(sys.argv[2]).read_bytes()
 
           checks = {
               "result": report.get("result") == "PASS",
@@ -251,6 +305,9 @@ jobs:
               "surface0_rescan_removed": report.get("surface0_ui_thread_full_model_rescan_removed") is True,
               "pdf_vertical_text_axis": report.get("pdf_vertical_text_axis_used") is True,
               "pdf_full_page_underlay": report.get("pdf_full_page_visual_underlay_enabled") is True,
+              "sq227_worker_helper_exported": b"window.SurveyQuantV227={restoreDropFilesSettings,sq227AugmentProfileFromRawDxf" in html,
+              "sq227_worker_helper_resolved": b"root.SurveyQuantV227[name]" in html,
+              "old_broken_worker_lookup_removed": b"const helpers=cadReaderHelpers.map(name=>{const fn=root[name];" not in html,
           }
 
           failed = [name for name, passed in checks.items() if not passed]
@@ -352,8 +409,8 @@ jobs:
           إصدار إصلاح مبني على APK الإصدار V263 الأصلي، مع الحفاظ على هوية التطبيق
           وشهادة التوقيع نفسها، ورفع رقم الإصدار إلى 267.
 
-          يتضمن البناء اختبارات تحقق آلية لملفات CAD/DXF، وفحوص سلامة حزمة APK،
-          والتحقق من بيانات Android والتوقيع قبل النشر.
+          يتضمن الإصدار إصلاح تمرير مكوّن استعادة سجلات DXF إلى عامل قراءة CAD،
+          مع اختبارات تحقق آلية لملفات CAD/DXF، وفحوص سلامة حزمة APK والتوقيع.
 
           **مهم:** اجتياز اختبارات البناء لا يغني عن تجربة قراءة ملفات DWG وDXF
           وملفات PDF الفعلية على أجهزة Android المستهدفة.
@@ -411,7 +468,7 @@ jobs:
           done
 
           grep -Fq 'Verification succesful' "$R/zipalign-verification.txt"
-          echo 'ACCEPTED: V267 static regressions, APK identity, alignment, and original signing certificate passed.'
+          echo 'ACCEPTED: V267 static regressions, SQ227 worker helper, APK identity, alignment, and original signing certificate passed.'
 
       - name: Upload accepted V267 APK artifact
         if: success()
@@ -432,7 +489,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.267
-          name: SurveyQuant v1.0.267 - V263 CAD reader and PDF fidelity repair
+          name: SurveyQuant v1.0.267 - V263 CAD reader worker helper fix
           body_path: ${{ runner.temp }}/sq267-release/README_V267_AR.md
           draft: false
           prerelease: false
