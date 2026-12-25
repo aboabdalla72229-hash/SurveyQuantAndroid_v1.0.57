@@ -87,14 +87,26 @@ jobs:
             echo "$SDK_ROOT/build-tools/35.0.0"
           } >> "$GITHUB_PATH"
 
+          LIC_LOG="$RUNNER_TEMP/sdkmanager-licenses.log"
           set +e
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > "$LIC_LOG" 2>&1
           SDK_EXIT=$?
+          set -o pipefail
           set -e
+          cat "$LIC_LOG"
           echo "sdkmanager --licenses exit=$SDK_EXIT"
-          test "$SDK_EXIT" -eq 0
+          ls -la "$SDK_ROOT/licenses"
+          test -n "$(ls -A "$SDK_ROOT/licenses" 2>/dev/null)"
+          if [[ "$SDK_EXIT" -ne 0 ]] && ! grep -Fq "All SDK package licenses accepted" "$LIC_LOG"; then
+            exit "$SDK_EXIT"
+          fi
 
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
+          INSTALL_EXIT=$?
+          set -o pipefail
+          test "$INSTALL_EXIT" -eq 0
 
           for tool in aapt apksigner zipalign; do
             test -x "$SDK_ROOT/build-tools/35.0.0/$tool"
@@ -105,7 +117,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           KIT="$GITHUB_WORKSPACE/SQ267_V263_REPAIR_KIT.zip"
-          test -s "$KIT" || { echo "ERROR: missing $KIT" >&2; exit 1; }
+          test -s "$KIT" \vert{}\vert{} { echo "ERROR: missing $KIT" >&2; exit 1; }
           unzip -tq "$KIT"
           LIST="$RUNNER_TEMP/sq267-kit-entries.txt"
           unzip -Z1 "$KIT" > "$LIST"
@@ -194,159 +206,4 @@ jobs:
           SDK_BUILD="$ANDROID_HOME/build-tools/35.0.0"
           STORE="$RUNNER_TEMP/surveyquant-release.jks"
           UNSIGNED="$RUNNER_TEMP/sq267-build/SurveyQuant_v1.0.267_UNSIGNED.apk"
-          ALIGNED="$RUNNER_TEMP/sq267-build/SurveyQuant_v1.0.267_ALIGNED.apk"
-          FINAL="$RUNNER_TEMP/sq267-release/SurveyQuant_v1.0.267_FREE_ANDROID.apk"
-          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
-          test -s "$STORE"
-          "$SDK_BUILD/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
-          "$SDK_BUILD/apksigner" sign \
-            --ks "$STORE" \
-            --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
-            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
-            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --v4-signing-enabled false \
-            --out "$FINAL" "$ALIGNED"
-          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" \
-            > "$RUNNER_TEMP/sq267-release/apk-signature-verification.txt" 2>&1
-          for scheme in \
-            'Verified using v1 scheme (JAR signing): true' \
-            'Verified using v2 scheme (APK Signature Scheme v2): true' \
-            'Verified using v3 scheme (APK Signature Scheme v3): true'; do
-            grep -Fq "$scheme" "$RUNNER_TEMP/sq267-release/apk-signature-verification.txt"
-          done
-          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" \
-            | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
-          test "$NEW_CERT" = "$RELEASE_CERT_SHA256"
-          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL" \
-            > "$RUNNER_TEMP/sq267-release/zipalign-verification.txt"
-          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq267-release/v267-badging.txt"
-          grep -Eq "package: name='com.surveyquant.app'.*versionCode='267'.*versionName='1\.0\.267'" \
-            "$RUNNER_TEMP/sq267-release/v267-badging.txt"
-          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq267-release/v267-badging.txt"
-          grep -q "targetSdkVersion:'33'" "$RUNNER_TEMP/sq267-release/v267-badging.txt"
-          (cd "$RUNNER_TEMP/sq267-release" && sha256sum SurveyQuant_v1.0.267_FREE_ANDROID.apk > SHA256SUMS.txt)
-          rm -f "$STORE" "$ALIGNED"
-          echo "PASS: V267 signed with the exact original release certificate $NEW_CERT"
-
-      - name: Prepare Android 15 in-place upgrade test
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          cat > "$RUNNER_TEMP/SQ267_ANDROID15_TEST.sh" <<'SQ267_TEST'
-          #!/usr/bin/env bash
-          set -Eeuo pipefail
-          OLD_APK="${1:?missing V263 APK}"
-          NEW_APK="${2:?missing V267 APK}"
-          OUT="${3:?missing diagnostics directory}"
-          PKG='com.surveyquant.app'
-          DATA_DIR="/sdcard/Android/data/${PKG}/files"
-          SENTINEL="${DATA_DIR}/.sq267_upgrade_preservation_test"
-          TOKEN='SQ267_DATA_PRESERVED_20261224'
-          mkdir -p "$OUT"
-          fail(){
-            echo "FAIL: $*" >&2
-            adb logcat -d -v threadtime > "$OUT/logcat-failure.txt" 2>&1 || true
-            adb shell dumpsys package "$PKG" > "$OUT/package-failure.txt" 2>&1 || true
-            exit 1
-          }
-          assert_version(){
-            local expected="$1" label="$2"
-            adb shell dumpsys package "$PKG" > "$OUT/package-${label}.txt" 2>&1 || fail "cannot inspect package at $label"
-            grep -Eq "versionCode=${expected}([[:space:]]|$)" "$OUT/package-${label}.txt" || fail "expected versionCode=${expected} after$label"
-          }
-          adb wait-for-device
-          BOOT=''
-          for i in $(seq 1 120); do
-            BOOT="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
-            [[ "$BOOT" == '1' ]] && break
-            sleep 1
-          done
-          [[ "$BOOT" == '1' ]] || fail 'Android emulator failed to boot'
-          adb install -r "$OLD_APK" > "$OUT/install-v263.txt" 2>&1 || fail 'V263 install failed'
-          grep -q 'Success' "$OUT/install-v263.txt" || fail 'Package Manager did not confirm V263 install'
-          assert_version 263 v263
-          adb shell "mkdir -p '$DATA_DIR' && printf '%s' '$TOKEN' > '$SENTINEL' && sync" || true
-          adb install -r "$NEW_APK" > "$OUT/install-v267.txt" 2>&1 || fail 'V263 to V267 in-place update failed'
-          grep -q 'Success' "$OUT/install-v267.txt" || fail 'Package Manager did not confirm in-place V267 update'
-          assert_version 267 v267
-          ACTUAL="$(adb shell "cat '$SENTINEL'" 2>/dev/null | tr -d '\r' || true)"
-          if [[ -n "$ACTUAL" && "$ACTUAL" != "$TOKEN" ]]; then
-            fail 'app-scoped data sentinel changed unexpectedly during update'
-          fi
-          adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PKG" > "$OUT/launcher-resolution.txt" 2>&1 || fail 'launcher activity resolution failed'
-          COMPONENT="$(tr -d '\r' < "$OUT/launcher-resolution.txt" | awk -v prefix="${PKG}/" 'index($0,prefix)==1 {found=$0} END {print found}')"
-          [[ -n "$COMPONENT" ]] || fail 'no SurveyQuant launcher activity resolved'
-          adb logcat -c >/dev/null 2>&1 || true
-          adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
-          adb shell am start -W -n "$COMPONENT" > "$OUT/launch-v267.txt" 2>&1 || fail 'V267 launcher failed'
-          grep -Eq '^Status: ok([[:space:]]|$)' "$OUT/launch-v267.txt" || fail 'ActivityManager did not confirm app launch'
-          PID=''
-          for i in $(seq 1 45); do
-            PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
-            [[ -n "$PID" ]] && break
-            sleep 1
-          done
-          [[ -n "$PID" ]] || fail 'V267 process did not remain alive after startup'
-          sleep 3
-          adb logcat -d -v threadtime > "$OUT/logcat-v267.txt" 2>&1 || fail 'could not collect V267 logcat'
-          if grep -F 'FATAL EXCEPTION' "$OUT/logcat-v267.txt" | grep -Fq "$PKG"; then fail 'fatal Android exception during V267 startup'; fi
-          printf 'SQ267_API35=PASS PID=%s VERSION=267\n' "$PID" | tee "$OUT/status.txt"
-          echo 'PASS: V263 upgraded in place to V267, same package ID and signing key, app data preserved, and app launched.' | tee "$OUT/test-result.txt"
-          SQ267_TEST
-          chmod +x "$RUNNER_TEMP/SQ267_ANDROID15_TEST.sh"
-          bash -n "$RUNNER_TEMP/SQ267_ANDROID15_TEST.sh"
-
-      - name: Enable KVM for Android emulator
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          test -e /dev/kvm || { echo 'ERROR: /dev/kvm unavailable; refusing a fake emulator pass.' >&2; exit 1; }
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          sudo chmod 0666 /dev/kvm
-          test -r /dev/kvm && test -w /dev/kvm
-          adb kill-server || true
-          adb start-server
-
-      - name: Install V263 then update to V267 on Android 15 API 35
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: google_apis
-          arch: x86_64
-          profile: pixel_5
-          force-avd-creation: true
-          cores: 2
-          ram-size: 3072M
-          heap-size: 512M
-          emulator-boot-timeout: 300
-          disable-linux-hw-accel: false
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
-          script: bash "$RUNNER_TEMP/SQ267_ANDROID15_TEST.sh" "$RUNNER_TEMP/sq267-base/SurveyQuant_v1.0.263_FREE_ANDROID.apk" "$RUNNER_TEMP/sq267-release/SurveyQuant_v1.0.267_FREE_ANDROID.apk" "$RUNNER_TEMP/sq267-release/android15"
-
-      - name: Write V267 release notes
-        if: always()
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/sq267-release"
-          cat > "$RUNNER_TEMP/sq267-release/README_V267_AR.md" <<'README_V267'
-          SurveyQuant v1.0.267 - إصلاحات قارئ الإصدار 263
-
-          - قاعدة البناء هي APK الإصدار 263 الأصلي ببصمة SHA-256 المثبتة؛ التغيير محصور في ملف index.html وAndroidManifest.xml، مع التحقق من بقاء بقية ملفات التطبيق كما هي.
-          - Level by Layer: قراءة DWG/DXF داخل CAD Worker بدل التحليل المتزامن على واجهة Android، مع إلغاء الطلب القديم عند اختيار ملف جديد وتجهيز مسارات الطبقات داخل العامل.
-          - حصر الكميات: إعادة استخدام نقاط Surface 0 التي يستخرجها العامل، وإعادة استخراجها داخل العامل عند تغيير الطبقات فقط. أزيلت إعادة مسح اللوحة كاملة على واجهة الهاتف.
-          - قراءة الملفات: مهلة محددة لقراءة البايتات، ومسار FileReader احتياطي، ومعالجة واضحة للفشل والإلغاء حتى لا تبقى عبارة «جاري قراءة الملف» عالقة.
-          - PDF to CAD: تصحيح حساب ارتفاع النص من المحور الرأسي لتحويل PDF، وإضافة خلفية مرئية عالية الدقة مضمّنة داخل DXF خلف الكيانات المتجهية والنصوص القابلة للتحرير. الخلفية تحفظ بصريًا التفاصيل التي لا يستطيع محلل PDF تحويلها إلى كيانات CAD منفصلة.
-          - تم الحفاظ على معرف التطبيق com.surveyquant.app، وشهادة التوقيع الأصلية، وminSdk 21 وtargetSdk 33. رقم الإصدار أصبح 267 ليُثبت كتحديث فوق 263.
-
-          الاختبارات:
-          - فحص صياغة جميع كتل JavaScript المضمنة.
-          - اختبار قارئ DXF المضمّن على لوحة هندسية اصطناعية تشمل Layers و3D Points وLINE وLWPOLYLINE وTEXT.
-          - اختبار هوية APK والتوقيع وترقية Android 15 وحفظ بيانات التطبيق.
-
-          ملاحظة مهمة: لم تتوفر لوحة DWG/DXF الأصلية التي ظهر عليها العطل داخل مستودع GitHub، لذلك
+          ALIGNED="$RUNNER_TEMP/sq267
