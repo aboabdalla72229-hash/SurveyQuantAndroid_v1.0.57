@@ -153,7 +153,16 @@ jobs:
           node --check SQ267_CAD_DXF_SMOKE.js
           echo 'PASS: all three repair scripts were extracted and syntax-checked.'
 
-      - name: Download and verify immutable V263 base APK
+      - name: Download accepted V263 APK artifact from successful run
+        uses: actions/download-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.263-FREE-ANDROID-APK-ACCEPTED
+          repository: ${{ github.repository }}
+          run-id: 51339223241
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sq267-base/v263-accepted-artifact
+
+      - name: Verify immutable V263 base APK
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -163,10 +172,23 @@ jobs:
                    "$RUNNER_TEMP/sq267-test"
 
           BASE="$RUNNER_TEMP/sq267-base/SurveyQuant_v1.0.263_FREE_ANDROID.apk"
-          curl --fail --location --retry 5 --retry-all-errors \
-            'https://github.com/aboabdalla72229-hash/SurveyQuantAndroid_v1.0.57/releases/download/v1.0.263/SurveyQuant_v1.0.263_FREE_ANDROID.apk' \
-            --output "$BASE"
+          ARTIFACT_DIR="$RUNNER_TEMP/sq267-base/v263-accepted-artifact"
+          mkdir -p "$ARTIFACT_DIR"
 
+          echo "Downloading the accepted V263 APK from its successful Actions run."
+          echo "Source run: 51339223241"
+          echo "Artifact: SurveyQuant-v1.0.263-FREE-ANDROID-APK-ACCEPTED"
+
+          APK_IN_ARTIFACT="$ARTIFACT_DIR/SurveyQuant_v1.0.263_FREE_ANDROID.apk"
+          CHECKSUMS="$ARTIFACT_DIR/SHA256SUMS.txt"
+          if [[ ! -s "$APK_IN_ARTIFACT" || ! -s "$CHECKSUMS" ]]; then
+            echo "ERROR: accepted V263 artifact is missing APK or SHA256SUMS.txt." >&2
+            find "$ARTIFACT_DIR" -maxdepth 2 -type f -printf '%p\n' >&2 || true
+            exit 1
+          fi
+
+          (cd "$ARTIFACT_DIR" && sha256sum -c SHA256SUMS.txt)
+          cp "$APK_IN_ARTIFACT" "$BASE"
           test -s "$BASE"
           printf '%s  %s\n' "$V263_APK_SHA256" "$BASE" | sha256sum -c -
 
