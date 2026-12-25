@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: surveyquant-v267-v263-reader-fix-${{ github.ref }}
+  group: surveyquant-v267-v263-reader-pdf-fix-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,7 +33,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate required signing secrets early
+      - name: Validate required signing secrets
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -43,7 +43,7 @@ jobs:
               exit 1
             fi
           done
-          echo 'PASS: Required signing secrets are present.'
+          echo 'PASS: all required signing secrets are available.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
@@ -69,13 +69,9 @@ jobs:
           sudo apt-get install -y unzip zip
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "SDK_ROOT=$SDK_ROOT"
-          ls -la "$SDK_ROOT" || true
-          find "$SDK_ROOT" -maxdepth 4 -ls || true
-
-          SDKMANAGER="$(find "$SDK_ROOT" -path '*/cmdline-tools/*/bin/sdkmanager' -type f -print | sort -V | tail -n 1 || true)"
-          echo "SDKMANAGER=$SDKMANAGER"
-          test -n "$SDKMANAGER" && test -x "$SDKMANAGER"
+          SDKMANAGER="$(find "$SDK_ROOT" -path '*/cmdline-tools/*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+          test -n "$SDKMANAGER"
+          test -x "$SDKMANAGER"
 
           {
             echo "ANDROID_HOME=$SDK_ROOT"
@@ -95,115 +91,333 @@ jobs:
           set -o pipefail
           set -e
           cat "$LIC_LOG"
-          echo "sdkmanager --licenses exit=$SDK_EXIT"
-          ls -la "$SDK_ROOT/licenses"
-          test -n "$(ls -A "$SDK_ROOT/licenses" 2>/dev/null)"
           if [[ "$SDK_EXIT" -ne 0 ]] && ! grep -Fq "All SDK package licenses accepted" "$LIC_LOG"; then
             exit "$SDK_EXIT"
           fi
 
-          set +o pipefail
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
-          INSTALL_EXIT=$?
-          set -o pipefail
-          test "$INSTALL_EXIT" -eq 0
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
 
           for tool in aapt apksigner zipalign; do
             test -x "$SDK_ROOT/build-tools/35.0.0/$tool"
           done
 
-      - name: Restore V267 repair scripts from upload kit
+      - name: Restore and validate V267 repair kit
         shell: bash
         run: |
           set -Eeuo pipefail
           KIT="$GITHUB_WORKSPACE/SQ267_V263_REPAIR_KIT.zip"
-          test -s "$KIT" \vert{}\vert{} { echo "ERROR: missing $KIT" >&2; exit 1; }
+
+          if [[ ! -s "$KIT" ]]; then
+            echo "ERROR: missing or empty repair kit: $KIT" >&2
+            exit 1
+          fi
+
           unzip -tq "$KIT"
           LIST="$RUNNER_TEMP/sq267-kit-entries.txt"
           unzip -Z1 "$KIT" > "$LIST"
+
+          EXPECTED=(
+            "SQ267_PATCH_APK.py"
+            "SQ267_REGRESSION_TEST.js"
+            "SQ267_CAD_DXF_SMOKE.js"
+          )
+
           ENTRY_COUNT="$(wc -l < "$LIST" | tr -d ' ')"
-          [[ "$ENTRY_COUNT" == "3" ]] || { echo "ERROR: expected exactly 3 entries in kit; found $ENTRY_COUNT" >&2; exit 1; }
-          for entry in SQ267_PATCH_APK.py SQ267_REGRESSION_TEST.js SQ267_CAD_DXF_SMOKE.js; do
+          if [[ "$ENTRY_COUNT" != "3" ]]; then
+            echo "ERROR: expected exactly 3 kit entries, found $ENTRY_COUNT" >&2
+            cat "$LIST" >&2
+            exit 1
+          fi
+
+          for entry in "${EXPECTED[@]}"; do
             COUNT="$(grep -Fxc "$entry" "$LIST" || true)"
-            [[ "$COUNT" == "1" ]] || { echo "ERROR: expected one $entry in kit; found$COUNT" >&2; exit 1; }
+            if [[ "$COUNT" != "1" ]]; then
+              echo "ERROR: expected exactly one $entry in repair kit; found $COUNT" >&2
+              exit 1
+            fi
           done
+
           TMP="$RUNNER_TEMP/sq267-kit"
-          rm -rf "$TMP" && mkdir -p "$TMP"
-          for entry in SQ267_PATCH_APK.py SQ267_REGRESSION_TEST.js SQ267_CAD_DXF_SMOKE.js; do
+          rm -rf "$TMP"
+          mkdir -p "$TMP"
+
+          for entry in "${EXPECTED[@]}"; do
             unzip -p "$KIT" "$entry" > "$TMP/$entry"
             test -s "$TMP/$entry"
             install -m 0644 "$TMP/$entry" "$GITHUB_WORKSPACE/$entry"
           done
+
           python3 -m py_compile SQ267_PATCH_APK.py
           node --check SQ267_REGRESSION_TEST.js
           node --check SQ267_CAD_DXF_SMOKE.js
-          ls -la SQ267_PATCH_APK.py SQ267_REGRESSION_TEST.js SQ267_CAD_DXF_SMOKE.js
-          echo 'PASS: V267 patch and test scripts restored and syntax-checked.'
+          echo 'PASS: all three repair scripts were extracted and syntax-checked.'
 
-      - name: Download immutable V263 base APK
+      - name: Download and verify immutable V263 base APK
         shell: bash
         run: |
           set -Eeuo pipefail
-          mkdir -p "$RUNNER_TEMP/sq267-base" "$RUNNER_TEMP/sq267-build" "$RUNNER_TEMP/sq267-release" "$RUNNER_TEMP/sq267-test"
+          mkdir -p "$RUNNER_TEMP/sq267-base" \
+                   "$RUNNER_TEMP/sq267-build" \
+                   "$RUNNER_TEMP/sq267-release" \
+                   "$RUNNER_TEMP/sq267-test"
+
+          BASE="$RUNNER_TEMP/sq267-base/SurveyQuant_v1.0.263_FREE_ANDROID.apk"
           curl --fail --location --retry 5 --retry-all-errors \
             'https://github.com/aboabdalla72229-hash/SurveyQuantAndroid_v1.0.57/releases/download/v1.0.263/SurveyQuant_v1.0.263_FREE_ANDROID.apk' \
-            --output "$RUNNER_TEMP/sq267-base/SurveyQuant_v1.0.263_FREE_ANDROID.apk"
-          BASE="$RUNNER_TEMP/sq267-base/SurveyQuant_v1.0.263_FREE_ANDROID.apk"
+            --output "$BASE"
+
           test -s "$BASE"
-          echo "$V263_APK_SHA256$BASE" | sha256sum -c -
+          printf '%s  %s\n' "$V263_APK_SHA256" "$BASE" | sha256sum -c -
+
+          SDK_BUILD="$ANDROID_HOME/build-tools/35.0.0"
+          BASE_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$BASE" \
+            | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          if [[ "$BASE_CERT" != "$RELEASE_CERT_SHA256" ]]; then
+            echo "ERROR: V263 base APK signing certificate does not match the official release certificate." >&2
+            exit 1
+          fi
+
+          echo "PASS: immutable V263 APK hash and original release certificate verified."
 
       - name: Patch exact V263 APK and run CAD/PDF regressions
         shell: bash
         run: |
           set -Eeuo pipefail
-          python3 SQ267_PATCH_APK.py \
-            --base-apk "$RUNNER_TEMP/sq267-base/SurveyQuant_v1.0.263_FREE_ANDROID.apk" \
-            --output-apk "$RUNNER_TEMP/sq267-build/SurveyQuant_v1.0.267_UNSIGNED.apk" \
-            --report "$RUNNER_TEMP/sq267-release/SQ267_PATCH_REPORT.json" \
-            | tee "$RUNNER_TEMP/sq267-release/apk-patch.log"
+          BASE="$RUNNER_TEMP/sq267-base/SurveyQuant_v1.0.263_FREE_ANDROID.apk"
           UNSIGNED="$RUNNER_TEMP/sq267-build/SurveyQuant_v1.0.267_UNSIGNED.apk"
+          REPORT="$RUNNER_TEMP/sq267-release/SQ267_PATCH_REPORT.json"
+
+          python3 SQ267_PATCH_APK.py \
+            --base-apk "$BASE" \
+            --output-apk "$UNSIGNED" \
+            --report "$REPORT" \
+            | tee "$RUNNER_TEMP/sq267-release/apk-patch.log"
+
           test -s "$UNSIGNED"
+          test -s "$REPORT"
           unzip -tq "$UNSIGNED"
-          unzip -p "$UNSIGNED" assets/index.html > "$RUNNER_TEMP/sq267-test/index.html"
-          unzip -p "$UNSIGNED" assets/dxf-parser.js > "$RUNNER_TEMP/sq267-test/dxf-parser.js"
+
+          unzip -p "$UNSIGNED" assets/index.html \
+            > "$RUNNER_TEMP/sq267-test/index.html"
+          unzip -p "$UNSIGNED" assets/dxf-parser.js \
+            > "$RUNNER_TEMP/sq267-test/dxf-parser.js"
+          test -s "$RUNNER_TEMP/sq267-test/index.html"
+          test -s "$RUNNER_TEMP/sq267-test/dxf-parser.js"
+
           node SQ267_REGRESSION_TEST.js "$RUNNER_TEMP/sq267-test/index.html" \
             | tee "$RUNNER_TEMP/sq267-release/regression-v267.log"
           node SQ267_CAD_DXF_SMOKE.js "$RUNNER_TEMP/sq267-test/dxf-parser.js" \
             | tee "$RUNNER_TEMP/sq267-release/dxf-smoke-v267.log"
-          python3 - "$RUNNER_TEMP/sq267-release/SQ267_PATCH_REPORT.json" <<'PY'
-          import json, pathlib, sys
-          r = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
-          assert r['result'] == 'PASS'
-          assert r['new_version_code'] == 267 and r['base_version_code'] == 263
-          assert r['package_id'] == 'com.surveyquant.app' and r['package_id_preserved'] is True
-          assert r['unchanged_payload_entries_match'] >= 600
-          assert r['only_index_and_manifest_modified'] is True
-          assert r['level_by_layer_worker_required'] is True
-          assert r['surface0_ui_thread_full_model_rescan_removed'] is True
-          assert r['pdf_vertical_text_axis_used'] is True and r['pdf_full_page_visual_underlay_enabled'] is True
-          print('PASS: V263 payload preservation and V267 targeted patch report')
+
+          python3 - "$REPORT" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+
+          checks = {
+              "result": report.get("result") == "PASS",
+              "new_version_code": report.get("new_version_code") == 267,
+              "base_version_code": report.get("base_version_code") == 263,
+              "package_id": report.get("package_id") == "com.surveyquant.app",
+              "package_id_preserved": report.get("package_id_preserved") is True,
+              "payload_preserved": report.get("unchanged_payload_entries_match", 0) >= 600,
+              "only_expected_entries_modified": report.get("only_index_and_manifest_modified") is True,
+              "level_by_layer_worker": report.get("level_by_layer_worker_required") is True,
+              "surface0_rescan_removed": report.get("surface0_ui_thread_full_model_rescan_removed") is True,
+              "pdf_vertical_text_axis": report.get("pdf_vertical_text_axis_used") is True,
+              "pdf_full_page_underlay": report.get("pdf_full_page_visual_underlay_enabled") is True,
+          }
+
+          failed = [name for name, passed in checks.items() if not passed]
+          for name, passed in checks.items():
+              print(f'{"PASS" if passed else "FAIL"}: {name}')
+          if failed:
+              raise SystemExit("V267 patch report failed acceptance checks: " + ", ".join(failed))
           PY
+
           SDK_BUILD="$ANDROID_HOME/build-tools/35.0.0"
           "$SDK_BUILD/aapt" dump badging "$UNSIGNED" \
             > "$RUNNER_TEMP/sq267-release/v267-unsigned-badging.txt"
+
           grep -Eq "package: name='com.surveyquant.app'.*versionCode='267'.*versionName='1\.0\.267'" \
             "$RUNNER_TEMP/sq267-release/v267-unsigned-badging.txt"
           grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq267-release/v267-unsigned-badging.txt"
           grep -q "targetSdkVersion:'33'" "$RUNNER_TEMP/sq267-release/v267-unsigned-badging.txt"
+
           unzip -Z1 "$UNSIGNED" > "$RUNNER_TEMP/sq267-release/v267-unsigned-entries.txt"
-          for entry in assets/dxf-parser.js assets/sq-dwg-worker.js assets/libredwg-writer/wasm/libredwg-web.wasm; do
+          for entry in \
+            assets/dxf-parser.js \
+            assets/sq-dwg-worker.js \
+            assets/libredwg-writer/wasm/libredwg-web.wasm; do
             grep -Fxq "$entry" "$RUNNER_TEMP/sq267-release/v267-unsigned-entries.txt"
           done
-          for abi in arm64-v8a armeabi-v7a; do
-            grep -Eq "^lib/${abi}/[^/]+\.so$" "$RUNNER_TEMP/sq267-release/v267-unsigned-entries.txt"
-          done
-          echo 'PASS: V267 manifest identity, minSdk 21, targetSdk 33 and original CAD/native asset inventory.'
 
-      - name: Align and sign V267 with the original release certificate
+          for abi in arm64-v8a armeabi-v7a; do
+            grep -Eq "^lib/${abi}/[^/]+\.so$" \
+              "$RUNNER_TEMP/sq267-release/v267-unsigned-entries.txt"
+          done
+
+          echo 'PASS: package identity, Android minimum version, and CAD/native assets verified.'
+
+      - name: Align, sign, and verify V267
         shell: bash
         run: |
           set -Eeuo pipefail
           SDK_BUILD="$ANDROID_HOME/build-tools/35.0.0"
           STORE="$RUNNER_TEMP/surveyquant-release.jks"
           UNSIGNED="$RUNNER_TEMP/sq267-build/SurveyQuant_v1.0.267_UNSIGNED.apk"
-          ALIGNED="$RUNNER_TEMP/sq267
+          ALIGNED="$RUNNER_TEMP/sq267-build/SurveyQuant_v1.0.267_ALIGNED.apk"
+          FINAL="$RUNNER_TEMP/sq267-release/SurveyQuant_v1.0.267_FREE_ANDROID.apk"
+
+          printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          test -s "$STORE"
+          test -s "$UNSIGNED"
+
+          "$SDK_BUILD/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
+          "$SDK_BUILD/apksigner" sign \
+            --ks "$STORE" \
+            --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
+            --key-pass env:SURVEYQUANT_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "$FINAL" "$ALIGNED"
+
+          test -s "$FINAL"
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" \
+            > "$RUNNER_TEMP/sq267-release/apk-signature-verification.txt" 2>&1
+
+          for scheme in \
+            'Verified using v1 scheme (JAR signing): true' \
+            'Verified using v2 scheme (APK Signature Scheme v2): true' \
+            'Verified using v3 scheme (APK Signature Scheme v3): true'; do
+            grep -Fq "$scheme" "$RUNNER_TEMP/sq267-release/apk-signature-verification.txt"
+          done
+
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL" \
+            > "$RUNNER_TEMP/sq267-release/zipalign-verification.txt"
+
+          NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" \
+            | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          if [[ "$NEW_CERT" != "$RELEASE_CERT_SHA256" ]]; then
+            echo "ERROR: V267 signing certificate differs from the established release certificate." >&2
+            exit 1
+          fi
+
+          "$SDK_BUILD/aapt" dump badging "$FINAL" \
+            > "$RUNNER_TEMP/sq267-release/v267-badging.txt"
+          grep -Eq "package: name='com.surveyquant.app'.*versionCode='267'.*versionName='1\.0\.267'" \
+            "$RUNNER_TEMP/sq267-release/v267-badging.txt"
+          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq267-release/v267-badging.txt"
+          grep -q "targetSdkVersion:'33'" "$RUNNER_TEMP/sq267-release/v267-badging.txt"
+
+          sha256sum "$FINAL" > "$RUNNER_TEMP/sq267-release/SHA256SUMS.txt"
+          echo 'PASS: V267 APK aligned, signed, package-checked, and certificate-verified.'
+
+      - name: Prepare Arabic release notes
+        if: success()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/sq267-release/README_V267_AR.md" <<'EOF'
+          # SurveyQuant v1.0.267
+
+          إصدار إصلاح مبني على APK الإصدار V263 الأصلي، مع الحفاظ على هوية التطبيق
+          وشهادة التوقيع نفسها، ورفع رقم الإصدار إلى 267.
+
+          يتضمن البناء اختبارات تحقق آلية لملفات CAD/DXF، وفحوص سلامة حزمة APK،
+          والتحقق من بيانات Android والتوقيع قبل النشر.
+
+          **مهم:** اجتياز اختبارات البناء لا يغني عن تجربة قراءة ملفات DWG وDXF
+          وملفات PDF الفعلية على أجهزة Android المستهدفة.
+          EOF
+
+      - name: Upload diagnostics regardless of result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.267-DIAGNOSTICS
+          path: |
+            ${{ runner.temp }}/sq267-release/SQ267_PATCH_REPORT.json
+            ${{ runner.temp }}/sq267-release/apk-patch.log
+            ${{ runner.temp }}/sq267-release/regression-v267.log
+            ${{ runner.temp }}/sq267-release/dxf-smoke-v267.log
+            ${{ runner.temp }}/sq267-release/apk-signature-verification.txt
+            ${{ runner.temp }}/sq267-release/zipalign-verification.txt
+            ${{ runner.temp }}/sq267-release/v267-badging.txt
+            ${{ runner.temp }}/sq267-release/SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Final V267 acceptance gates
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          R="$RUNNER_TEMP/sq267-release"
+
+          for f in \
+            "$R/SurveyQuant_v1.0.267_FREE_ANDROID.apk" \
+            "$R/SHA256SUMS.txt" \
+            "$R/SQ267_PATCH_REPORT.json" \
+            "$R/regression-v267.log" \
+            "$R/dxf-smoke-v267.log" \
+            "$R/apk-signature-verification.txt" \
+            "$R/zipalign-verification.txt" \
+            "$R/v267-badging.txt" \
+            "$R/README_V267_AR.md"; do
+            if [[ ! -s "$f" ]]; then
+              echo "FAIL: missing acceptance evidence $f" >&2
+              exit 1
+            fi
+          done
+
+          grep -q '"result": "PASS"' "$R/SQ267_PATCH_REPORT.json"
+          grep -Eq "package: name='com.surveyquant.app'.*versionCode='267'.*versionName='1\.0\.267'" "$R/v267-badging.txt"
+          grep -q "sdkVersion:'21'" "$R/v267-badging.txt"
+          grep -q "targetSdkVersion:'33'" "$R/v267-badging.txt"
+
+          for scheme in \
+            'Verified using v1 scheme (JAR signing): true' \
+            'Verified using v2 scheme (APK Signature Scheme v2): true' \
+            'Verified using v3 scheme (APK Signature Scheme v3): true'; do
+            grep -Fq "$scheme" "$R/apk-signature-verification.txt"
+          done
+
+          grep -Fq 'Verification succesful' "$R/zipalign-verification.txt"
+          echo 'ACCEPTED: V267 static regressions, APK identity, alignment, and original signing certificate passed.'
+
+      - name: Upload accepted V267 APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurveyQuant-v1.0.267-FREE-ANDROID-APK-ACCEPTED
+          path: |
+            ${{ runner.temp }}/sq267-release/SurveyQuant_v1.0.267_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq267-release/README_V267_AR.md
+            ${{ runner.temp }}/sq267-release/SHA256SUMS.txt
+            ${{ runner.temp }}/sq267-release/v267-badging.txt
+            ${{ runner.temp }}/sq267-release/apk-signature-verification.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish immutable V267 release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.267
+          name: SurveyQuant v1.0.267 - V263 CAD reader and PDF fidelity repair
+          body_path: ${{ runner.temp }}/sq267-release/README_V267_AR.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            ${{ runner.temp }}/sq267-release/SurveyQuant_v1.0.267_FREE_ANDROID.apk
+            ${{ runner.temp }}/sq267-release/README_V267_AR.md
+            ${{ runner.temp }}/sq267-release/SHA256SUMS.txt
