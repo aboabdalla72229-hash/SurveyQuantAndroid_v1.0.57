@@ -355,7 +355,7 @@ jobs:
           grep -q 'SQ268_WORKER_REGRESSION=PASS' "$R/worker-regression.log"
           grep -Fq 'Verified using v3 scheme (APK Signature Scheme v3): true' "$R/apk-signature-verification.txt"
           grep -q "versionCode='268'" "$R/v268-badging.txt"
-          sha256sum -c "$R/SHA256SUMS.txt"
+          (cd "$R" && sha256sum --check --strict SHA256SUMS.txt)
           echo 'PASS: V268 final acceptance gates completed.'
 
       - name: Publish immutable V268 release
