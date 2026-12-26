@@ -8,6 +8,7 @@ on:
     paths:
       - 'SQ268_PATCH_APK.py'
       - 'SQ268_WORKER_REGRESSION_TEST.js'
+      - 'SurveyQuant_V268_WorkerFix_Upload_Kit.zip'
       - '.github/workflows/build-v268-webview-worker-self-contained.yml'
 
 permissions:
@@ -61,6 +62,47 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      # V268 repair sources are stored in the committed upload ZIP, not at repository root.
+      # Restore them before any later step attempts to compile or execute them.
+      - name: Restore V268 patch sources from the committed upload kit
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          KIT="$GITHUB_WORKSPACE/SurveyQuant_V268_WorkerFix_Upload_Kit.zip"
+          RESTORE="$RUNNER_TEMP/sq268-upload-kit"
+          test -s "$KIT" || { echo "ERROR: missing V268 upload kit: $KIT" >&2; exit 1; }
+          mkdir -p "$RESTORE"
+          python3 - "$KIT" "$RESTORE" <<'PY'
+          import pathlib, sys, zipfile
+          archive, destination = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          required = (
+              "v268_upload/SQ268_PATCH_APK.py",
+              "v268_upload/SQ268_WORKER_REGRESSION_TEST.js",
+          )
+          with zipfile.ZipFile(archive, "r") as z:
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"ERROR: corrupt member in V268 upload kit: {bad}")
+              names = set(z.namelist())
+              missing = [name for name in required if name not in names]
+              if missing:
+                  raise SystemExit("ERROR: V268 upload kit is missing: " + ", ".join(missing))
+              for name in required:
+                  data = z.read(name)
+                  if not data:
+                      raise SystemExit(f"ERROR: empty V268 source file: {name}")
+                  target = destination / name
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(data)
+          PY
+          PATCH="$RESTORE/v268_upload/SQ268_PATCH_APK.py"
+          TEST="$RESTORE/v268_upload/SQ268_WORKER_REGRESSION_TEST.js"
+          install -m 0644 "$PATCH" "$GITHUB_WORKSPACE/SQ268_PATCH_APK.py"
+          install -m 0644 "$TEST" "$GITHUB_WORKSPACE/SQ268_WORKER_REGRESSION_TEST.js"
+          test -s "$GITHUB_WORKSPACE/SQ268_PATCH_APK.py"
+          test -s "$GITHUB_WORKSPACE/SQ268_WORKER_REGRESSION_TEST.js"
+          echo "PASS: V268 patch and regression sources restored from the validated upload kit."
 
       - name: Install Android build tools
         shell: bash
@@ -179,8 +221,7 @@ jobs:
           PY
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" \
             > "$RUNNER_TEMP/sq268-release/v268-unsigned-badging.txt"
-          grep -Eq "package: name='com.surveyquant.app'.*versionCode='268'.*versionName='1\\.0\\.268'" \
-            "$RUNNER_TEMP/sq268-release/v268-unsigned-badging.txt"
+          grep -Eq "package: name='com.surveyquant.app'.*versionCode='268'.*versionName='1\\.0\\.268'" "$RUNNER_TEMP/sq268-release/v268-unsigned-badging.txt"
           grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq268-release/v268-unsigned-badging.txt"
           grep -q "targetSdkVersion:'33'" "$RUNNER_TEMP/sq268-release/v268-unsigned-badging.txt"
           unzip -Z1 "$APK" > "$RUNNER_TEMP/sq268-release/v268-unsigned-entries.txt"
@@ -236,8 +277,7 @@ jobs:
           test "$NEW_CERT" = "$RELEASE_CERT_SHA256"
           "$SDK_BUILD/aapt" dump badging "$FINAL" \
             > "$RUNNER_TEMP/sq268-release/v268-badging.txt"
-          grep -Eq "package: name='com.surveyquant.app'.*versionCode='268'.*versionName='1\\.0\\.268'" \
-            "$RUNNER_TEMP/sq268-release/v268-badging.txt"
+          grep -Eq "package: name='com.surveyquant.app'.*versionCode='268'.*versionName='1\\.0\\.268'" "$RUNNER_TEMP/sq268-release/v268-badging.txt"
           grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq268-release/v268-badging.txt"
           grep -q "targetSdkVersion:'33'" "$RUNNER_TEMP/sq268-release/v268-badging.txt"
           (cd "$RUNNER_TEMP/sq268-release" && sha256sum SurveyQuant_v1.0.268_FREE_ANDROID.apk > SHA256SUMS.txt)
