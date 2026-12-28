@@ -8,6 +8,7 @@ on:
     paths:
       - 'SQ269_PATCH_APK.py'
       - 'SQ269_REGRESSION_TEST.js'
+      - 'SurveyQuant_V269_UPLOAD_KIT.zip'
       - '.github/workflows/build-v269-cad-reader-pdf-fidelity.yml'
 
 permissions:
@@ -54,68 +55,123 @@ jobs:
           set -Eeuo pipefail
           sudo apt-get update
           sudo apt-get install -y unzip zip
+
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f -print | sort -V | tail -n 1)"
+
           test -x "$SDKMANAGER"
+
           {
             echo "ANDROID_HOME=$SDK_ROOT"
             echo "ANDROID_SDK_ROOT=$SDK_ROOT"
           } >> "$GITHUB_ENV"
+
           # Bare directory entries belong in GITHUB_PATH, not GITHUB_ENV.
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
+
           set +e
           yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
           LICENSE_STATUS=${PIPESTATUS[1]}
           set -e
+
           test "$LICENSE_STATUS" -eq 0
+
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
             'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
+
           for tool in aapt apksigner zipalign; do
             test -x "$SDK_ROOT/build-tools/35.0.0/$tool"
           done
 
-      - name: Validate V269 patch and regression tools
+      - name: Extract and validate V269 patch kit
         shell: bash
         run: |
           set -Eeuo pipefail
-          test -s SQ269_PATCH_APK.py
-          test -s SQ269_REGRESSION_TEST.js
-          python3 -m py_compile SQ269_PATCH_APK.py
-          node --check SQ269_REGRESSION_TEST.js
-          echo 'PASS: V269 patcher and regression suite are present and syntactically valid.'
+
+          KIT="$GITHUB_WORKSPACE/SurveyQuant_V269_UPLOAD_KIT.zip"
+          KIT_DIR="$RUNNER_TEMP/sq269-upload-kit"
+
+          test -s "$KIT"
+
+          mkdir -p "$KIT_DIR"
+
+          unzip -oq "$KIT" -d "$KIT_DIR"
+
+          test -s "$KIT_DIR/SQ269_PATCH_APK.py"
+          test -s "$KIT_DIR/SQ269_REGRESSION_TEST.js"
+
+          install -m 0644 \
+            "$KIT_DIR/SQ269_PATCH_APK.py" \
+            "$GITHUB_WORKSPACE/SQ269_PATCH_APK.py"
+
+          install -m 0644 \
+            "$KIT_DIR/SQ269_REGRESSION_TEST.js" \
+            "$GITHUB_WORKSPACE/SQ269_REGRESSION_TEST.js"
+
+          python3 -m py_compile "$GITHUB_WORKSPACE/SQ269_PATCH_APK.py"
+
+          node --check "$GITHUB_WORKSPACE/SQ269_REGRESSION_TEST.js"
+
+          echo 'PASS: V269 patch kit extracted and both tools validated.'
 
       - name: Download and verify immutable V268 base APK
         shell: bash
         run: |
           set -Eeuo pipefail
-          mkdir -p "$RUNNER_TEMP/sq269-base" "$RUNNER_TEMP/sq269-build" "$RUNNER_TEMP/sq269-test" "$RUNNER_TEMP/sq269-release"
+
+          mkdir -p \
+            "$RUNNER_TEMP/sq269-base" \
+            "$RUNNER_TEMP/sq269-build" \
+            "$RUNNER_TEMP/sq269-test" \
+            "$RUNNER_TEMP/sq269-release"
+
           BASE="$RUNNER_TEMP/sq269-base/SurveyQuant_v1.0.268_FREE_ANDROID.apk"
+
           curl --fail --location --retry 5 --retry-all-errors \
             'https://github.com/aboabdalla72229-hash/SurveyQuantAndroid_v1.0.57/releases/download/v1.0.268/SurveyQuant_v1.0.268_FREE_ANDROID.apk' \
             --output "$BASE"
+
           test -s "$BASE"
+
           printf '%s  %s\n' "$V268_APK_SHA256" "$BASE" | sha256sum -c -
+
           unzip -tq "$BASE"
+
           BASE_CERT="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$BASE" \
             | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+
           test "$BASE_CERT" = "$RELEASE_CERT_SHA256"
+
           echo 'PASS: exact V268 base APK hash and original release signing certificate verified.'
 
       - name: Patch V268 with V269 targeted CAD and PDF fixes
         shell: bash
         run: |
           set -Eeuo pipefail
+
           BASE="$RUNNER_TEMP/sq269-base/SurveyQuant_v1.0.268_FREE_ANDROID.apk"
+
           UNSIGNED="$RUNNER_TEMP/sq269-build/SurveyQuant_v1.0.269_UNSIGNED.apk"
+
           REPORT="$RUNNER_TEMP/sq269-release/SQ269_PATCH_REPORT.json"
-          python3 SQ269_PATCH_APK.py --base-apk "$BASE" --output-apk "$UNSIGNED" --report "$REPORT" \
+
+          python3 SQ269_PATCH_APK.py \
+            --base-apk "$BASE" \
+            --output-apk "$UNSIGNED" \
+            --report "$REPORT" \
             | tee "$RUNNER_TEMP/sq269-release/apk-patch.log"
+
           test -s "$UNSIGNED" && test -s "$REPORT"
+
           unzip -tq "$UNSIGNED"
+
           python3 - "$REPORT" <<'PY'
           import json, pathlib, sys
+
           r=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+
           checks={
             'patch result':r.get('result')=='PASS',
             'base V268':r.get('base_version_code')==268,
@@ -129,156 +185,339 @@ jobs:
             'PDF underlay coordinate alignment':r.get('pdf_dxf_coordinates_aligned_to_embedded_raster') is True,
             'update guard synchronized':r.get('in_app_update_guard_version_synchronized') is True,
           }
-          for k,v in checks.items(): print(('PASS' if v else 'FAIL')+': '+k)
+
+          for k,v in checks.items():
+              print(('PASS' if v else 'FAIL')+': '+k)
+
           bad=[k for k,v in checks.items() if not v]
-          if bad: raise SystemExit('V269 patch report acceptance failed: '+', '.join(bad))
+
+          if bad:
+              raise SystemExit('V269 patch report acceptance failed: '+', '.join(bad))
           PY
 
       - name: Run geometry equivalence, PDF alignment and worker regressions
         shell: bash
         run: |
           set -Eeuo pipefail
+
           APK="$RUNNER_TEMP/sq269-build/SurveyQuant_v1.0.269_UNSIGNED.apk"
+
           BASE="$RUNNER_TEMP/sq269-base/SurveyQuant_v1.0.268_FREE_ANDROID.apk"
+
           HTML="$RUNNER_TEMP/sq269-test/index.html"
+
           BASE_HTML="$RUNNER_TEMP/sq269-test/v268-base-index.html"
+
           unzip -p "$APK" assets/index.html > "$HTML"
+
           unzip -p "$BASE" assets/index.html > "$BASE_HTML"
+
           test -s "$HTML" && test -s "$BASE_HTML"
+
           node --check SQ269_REGRESSION_TEST.js
-          node SQ269_REGRESSION_TEST.js "$HTML" "$BASE_HTML" | tee "$RUNNER_TEMP/sq269-release/regression-v269.log"
-          grep -Fq 'SQ269_REGRESSION=PASS' "$RUNNER_TEMP/sq269-release/regression-v269.log"
+
+          node SQ269_REGRESSION_TEST.js "$HTML" "$BASE_HTML" \
+            | tee "$RUNNER_TEMP/sq269-release/regression-v269.log"
+
+          grep -Fq 'SQ269_REGRESSION=PASS' \
+            "$RUNNER_TEMP/sq269-release/regression-v269.log"
+
           python3 - "$HTML" <<'PY'
           from html.parser import HTMLParser
           from pathlib import Path
           import subprocess, sys, tempfile
+
           class Scripts(HTMLParser):
-              def __init__(self): super().__init__(); self.items=[]; self.current=None
+              def __init__(self):
+                  super().__init__()
+                  self.items=[]
+                  self.current=None
+
               def handle_starttag(self,tag,attrs):
-                  if tag.lower()=='script': self.current=[dict(attrs),'']
+                  if tag.lower()=='script':
+                      self.current=[dict(attrs),'']
+
               def handle_data(self,data):
-                  if self.current is not None: self.current[1]+=data
+                  if self.current is not None:
+                      self.current[1]+=data
+
               def handle_endtag(self,tag):
-                  if tag.lower()=='script' and self.current is not None: self.items.append(self.current); self.current=None
+                  if tag.lower()=='script' and self.current is not None:
+                      self.items.append(self.current)
+                      self.current=None
+
           html=Path(sys.argv[1]).read_text(encoding='utf-8')
-          parser=Scripts(); parser.feed(html)
+
+          parser=Scripts()
+          parser.feed(html)
+
           count=0
+
           with tempfile.TemporaryDirectory() as d:
               for attrs,body in parser.items:
-                  if attrs.get('src') or not body.strip(): continue
+                  if attrs.get('src') or not body.strip():
+                      continue
+
                   typ=(attrs.get('type') or '').lower()
-                  if typ in ('text/plain','application/octet-stream','application/json','application/ld+json'): continue
-                  p=Path(d)/f'inline-{count}.js';p.write_text(body,encoding='utf-8')
+
+                  if typ in ('text/plain','application/octet-stream','application/json','application/ld+json'):
+                      continue
+
+                  p=Path(d)/f'inline-{count}.js'
+                  p.write_text(body,encoding='utf-8')
+
                   subprocess.run(['node','--check',str(p)],check=True)
+
                   count+=1
-          if count<25: raise SystemExit(f'Unexpectedly few inline JS blocks checked: {count}')
+
+          if count<25:
+              raise SystemExit(f'Unexpectedly few inline JS blocks checked: {count}')
+
           print(f'PASS: syntax checked {count} inline JavaScript blocks from the final V269 HTML.')
           PY
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" > "$RUNNER_TEMP/sq269-release/v269-unsigned-badging.txt"
-          grep -Eq "package: name='com.surveyquant.app'.*versionCode='269'.*versionName='1\\.0\\.269'" "$RUNNER_TEMP/sq269-release/v269-unsigned-badging.txt"
-          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq269-release/v269-unsigned-badging.txt"
-          grep -q "targetSdkVersion:'33'" "$RUNNER_TEMP/sq269-release/v269-unsigned-badging.txt"
+
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" \
+            > "$RUNNER_TEMP/sq269-release/v269-unsigned-badging.txt"
+
+          grep -Eq "package: name='com.surveyquant.app'.*versionCode='269'.*versionName='1\\.0\\.269'" \
+            "$RUNNER_TEMP/sq269-release/v269-unsigned-badging.txt"
+
+          grep -q "sdkVersion:'21'" \
+            "$RUNNER_TEMP/sq269-release/v269-unsigned-badging.txt"
+
+          grep -q "targetSdkVersion:'33'" \
+            "$RUNNER_TEMP/sq269-release/v269-unsigned-badging.txt"
+
           echo 'PASS: V269 manifest retains package identity, minSdk 21 and targetSdk 33.'
 
       - name: Align and sign V269 with the original release certificate
         shell: bash
         run: |
           set -Eeuo pipefail
-          for name in SURVEYQUANT_KEYSTORE_BASE64 SURVEYQUANT_KEYSTORE_PASSWORD SURVEYQUANT_KEY_ALIAS SURVEYQUANT_KEY_PASSWORD; do
-            [[ -n "${!name:-}" ]] || { echo "ERROR: missing GitHub secret $name" >&2; exit 1; }
+
+          for name in \
+            SURVEYQUANT_KEYSTORE_BASE64 \
+            SURVEYQUANT_KEYSTORE_PASSWORD \
+            SURVEYQUANT_KEY_ALIAS \
+            SURVEYQUANT_KEY_PASSWORD; do
+
+            [[ -n "${!name:-}" ]] || {
+              echo "ERROR: missing GitHub secret $name" >&2
+              exit 1
+            }
+
           done
+
           SDK_BUILD="$ANDROID_HOME/build-tools/35.0.0"
+
           STORE="$RUNNER_TEMP/surveyquant-release.jks"
+
           UNSIGNED="$RUNNER_TEMP/sq269-build/SurveyQuant_v1.0.269_UNSIGNED.apk"
+
           ALIGNED="$RUNNER_TEMP/sq269-build/SurveyQuant_v1.0.269_ALIGNED.apk"
+
           FINAL="$RUNNER_TEMP/sq269-release/SurveyQuant_v1.0.269_FREE_ANDROID.apk"
+
           printf '%s' "$SURVEYQUANT_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+
           test -s "$STORE"
+
           "$SDK_BUILD/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
+
           "$SDK_BUILD/apksigner" sign \
-            --ks "$STORE" --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
+            --ks "$STORE" \
+            --ks-key-alias "$SURVEYQUANT_KEY_ALIAS" \
             --ks-pass env:SURVEYQUANT_KEYSTORE_PASSWORD \
             --key-pass env:SURVEYQUANT_KEY_PASSWORD \
-            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
-            --v4-signing-enabled false --out "$FINAL" "$ALIGNED"
-          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" > "$RUNNER_TEMP/sq269-release/apk-signature-verification.txt" 2>&1
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "$FINAL" "$ALIGNED"
+
+          "$SDK_BUILD/apksigner" verify --verbose "$FINAL" \
+            > "$RUNNER_TEMP/sq269-release/apk-signature-verification.txt" 2>&1
+
           for scheme in \
             'Verified using v1 scheme (JAR signing): true' \
             'Verified using v2 scheme (APK Signature Scheme v2): true' \
             'Verified using v3 scheme (APK Signature Scheme v3): true'; do
-            grep -Fq "$scheme" "$RUNNER_TEMP/sq269-release/apk-signature-verification.txt"
+
+            grep -Fq "$scheme" \
+              "$RUNNER_TEMP/sq269-release/apk-signature-verification.txt"
+
           done
-          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL" > "$RUNNER_TEMP/sq269-release/zipalign-verification.txt"
+
+          "$SDK_BUILD/zipalign" -c -v 4 "$FINAL" \
+            > "$RUNNER_TEMP/sq269-release/zipalign-verification.txt"
+
           NEW_CERT="$("$SDK_BUILD/apksigner" verify --print-certs "$FINAL" \
             | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+
           test "$NEW_CERT" = "$RELEASE_CERT_SHA256"
-          "$SDK_BUILD/aapt" dump badging "$FINAL" > "$RUNNER_TEMP/sq269-release/v269-badging.txt"
-          grep -Eq "package: name='com.surveyquant.app'.*versionCode='269'.*versionName='1\\.0\\.269'" "$RUNNER_TEMP/sq269-release/v269-badging.txt"
-          grep -q "sdkVersion:'21'" "$RUNNER_TEMP/sq269-release/v269-badging.txt"
-          grep -q "targetSdkVersion:'33'" "$RUNNER_TEMP/sq269-release/v269-badging.txt"
-          (cd "$RUNNER_TEMP/sq269-release" && sha256sum SurveyQuant_v1.0.269_FREE_ANDROID.apk > SHA256SUMS.txt)
+
+          "$SDK_BUILD/aapt" dump badging "$FINAL" \
+            > "$RUNNER_TEMP/sq269-release/v269-badging.txt"
+
+          grep -Eq "package: name='com.surveyquant.app'.*versionCode='269'.*versionName='1\\.0\\.269'" \
+            "$RUNNER_TEMP/sq269-release/v269-badging.txt"
+
+          grep -q "sdkVersion:'21'" \
+            "$RUNNER_TEMP/sq269-release/v269-badging.txt"
+
+          grep -q "targetSdkVersion:'33'" \
+            "$RUNNER_TEMP/sq269-release/v269-badging.txt"
+
+          (cd "$RUNNER_TEMP/sq269-release" && \
+            sha256sum SurveyQuant_v1.0.269_FREE_ANDROID.apk > SHA256SUMS.txt)
+
           rm -f "$STORE" "$ALIGNED"
+
           echo "PASS: V269 signed with original release certificate $NEW_CERT and verified as an in-place update."
 
       - name: Prepare Android 15 in-place update test
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cat > "$RUNNER_TEMP/SQ269_ANDROID15_TEST.sh" <<'TEST'
           #!/usr/bin/env bash
           set -Eeuo pipefail
+
           OLD_APK="${1:?missing V268 APK}"
           NEW_APK="${2:?missing V269 APK}"
           OUT="${3:?missing diagnostics directory}"
+
           PKG='com.surveyquant.app'
+
           DATA_DIR="/sdcard/Android/data/${PKG}/files"
+
           SENTINEL="${DATA_DIR}/.sq269_upgrade_preservation_test"
+
           TOKEN='SQ269_DATA_PRESERVED_20261228'
+
           mkdir -p "$OUT"
-          fail(){ echo "FAIL: $*" >&2; adb logcat -d -v threadtime > "$OUT/logcat-failure.txt" 2>&1 || true; adb shell dumpsys package "$PKG" > "$OUT/package-failure.txt" 2>&1 || true; exit 1; }
-          version(){ adb shell dumpsys package "$PKG" > "$OUT/package-$2.txt" 2>&1 || fail "cannot inspect package after $2"; grep -Eq "versionCode=$1([[:space:]]|$)" "$OUT/package-$2.txt" || fail "expected versionCode=$1 after $2"; }
+
+          fail(){
+            echo "FAIL: $*" >&2
+            adb logcat -d -v threadtime > "$OUT/logcat-failure.txt" 2>&1 || true
+            adb shell dumpsys package "$PKG" > "$OUT/package-failure.txt" 2>&1 || true
+            exit 1
+          }
+
+          version(){
+            adb shell dumpsys package "$PKG" > "$OUT/package-$2.txt" 2>&1 \
+              || fail "cannot inspect package after $2"
+
+            grep -Eq "versionCode=$1([[:space:]]|$)" "$OUT/package-$2.txt" \
+              || fail "expected versionCode=$1 after $2"
+          }
+
           adb wait-for-device
+
           BOOT=''
-          for i in $(seq 1 120); do BOOT="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"; [[ "$BOOT" == '1' ]] && break; sleep 1; done
+
+          for i in $(seq 1 120); do
+            BOOT="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            [[ "$BOOT" == '1' ]] && break
+            sleep 1
+          done
+
           [[ "$BOOT" == '1' ]] || fail 'Android emulator failed to boot'
-          adb install -r "$OLD_APK" > "$OUT/install-v268.txt" 2>&1 || fail 'V268 install failed'
-          grep -q 'Success' "$OUT/install-v268.txt" || fail 'V268 install was not confirmed'
+
+          adb install -r "$OLD_APK" > "$OUT/install-v268.txt" 2>&1 \
+            || fail 'V268 install failed'
+
+          grep -q 'Success' "$OUT/install-v268.txt" \
+            || fail 'V268 install was not confirmed'
+
           version 268 v268
-          adb shell "mkdir -p '$DATA_DIR' && printf '%s' '$TOKEN' > '$SENTINEL' && sync" || fail 'could not create preservation sentinel'
-          adb install -r "$NEW_APK" > "$OUT/install-v269.txt" 2>&1 || fail 'V268 to V269 in-place update failed'
-          grep -q 'Success' "$OUT/install-v269.txt" || fail 'V269 in-place update was not confirmed'
+
+          adb shell "mkdir -p '$DATA_DIR' && printf '%s' '$TOKEN' > '$SENTINEL' && sync" \
+            || fail 'could not create preservation sentinel'
+
+          adb install -r "$NEW_APK" > "$OUT/install-v269.txt" 2>&1 \
+            || fail 'V268 to V269 in-place update failed'
+
+          grep -q 'Success' "$OUT/install-v269.txt" \
+            || fail 'V269 in-place update was not confirmed'
+
           version 269 v269
+
           ACTUAL="$(adb shell "cat '$SENTINEL'" 2>/dev/null | tr -d '\r' || true)"
-          [[ "$ACTUAL" == "$TOKEN" ]] || fail 'app-scoped external data sentinel was not preserved'
-          adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PKG" > "$OUT/launcher-resolution.txt" 2>&1 || fail 'launcher resolution failed'
-          COMPONENT="$(tr -d '\r' < "$OUT/launcher-resolution.txt" | awk -v prefix="${PKG}/" 'index($0,prefix)==1 {found=$0} END {print found}')"
+
+          [[ "$ACTUAL" == "$TOKEN" ]] \
+            || fail 'app-scoped external data sentinel was not preserved'
+
+          adb shell cmd package resolve-activity --brief \
+            -a android.intent.action.MAIN \
+            -c android.intent.category.LAUNCHER \
+            -p "$PKG" > "$OUT/launcher-resolution.txt" 2>&1 \
+            || fail 'launcher resolution failed'
+
+          COMPONENT="$(tr -d '\r' < "$OUT/launcher-resolution.txt" \
+            | awk -v prefix="${PKG}/" 'index($0,prefix)==1 {found=$0} END {print found}')"
+
           [[ -n "$COMPONENT" ]] || fail 'no SurveyQuant launcher activity resolved'
+
           adb logcat -c >/dev/null 2>&1 || true
+
           adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
-          adb shell am start -W -n "$COMPONENT" > "$OUT/launch-v269.txt" 2>&1 || fail 'V269 launcher failed'
-          grep -Eq '^Status: ok([[:space:]]|$)' "$OUT/launch-v269.txt" || fail 'ActivityManager did not confirm V269 launch'
+
+          adb shell am start -W -n "$COMPONENT" > "$OUT/launch-v269.txt" 2>&1 \
+            || fail 'V269 launcher failed'
+
+          grep -Eq '^Status: ok([[:space:]]|$)' "$OUT/launch-v269.txt" \
+            || fail 'ActivityManager did not confirm V269 launch'
+
           PID=''
-          for i in $(seq 1 45); do PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"; [[ -n "$PID" ]] && break; sleep 1; done
+
+          for i in $(seq 1 45); do
+            PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+            [[ -n "$PID" ]] && break
+            sleep 1
+          done
+
           [[ -n "$PID" ]] || fail 'V269 process did not remain alive after startup'
+
           sleep 3
-          adb logcat -d -v threadtime > "$OUT/logcat-v269.txt" 2>&1 || fail 'could not capture logcat'
-          grep -q 'FATAL EXCEPTION' "$OUT/logcat-v269.txt" && fail 'fatal Android exception during startup'
-          printf 'SQ269_API35=PASS PID=%s VERSION=269\n' "$PID" | tee "$OUT/status.txt"
-          echo 'PASS: V268 upgraded in place to V269, package and signature preserved, app data sentinel retained, and app launched.' | tee "$OUT/test-result.txt"
+
+          adb logcat -d -v threadtime > "$OUT/logcat-v269.txt" 2>&1 \
+            || fail 'could not capture logcat'
+
+          grep -q 'FATAL EXCEPTION' "$OUT/logcat-v269.txt" \
+            && fail 'fatal Android exception during startup'
+
+          printf 'SQ269_API35=PASS PID=%s VERSION=269\n' "$PID" \
+            | tee "$OUT/status.txt"
+
+          echo 'PASS: V268 upgraded in place to V269, package and signature preserved, app data sentinel retained, and app launched.' \
+            | tee "$OUT/test-result.txt"
           TEST
+
           chmod +x "$RUNNER_TEMP/SQ269_ANDROID15_TEST.sh"
+
           bash -n "$RUNNER_TEMP/SQ269_ANDROID15_TEST.sh"
 
       - name: Enable KVM for Android emulator
         shell: bash
         run: |
           set -Eeuo pipefail
-          test -e /dev/kvm || { echo 'ERROR: /dev/kvm unavailable; refusing to skip Android 15 update testing.' >&2; exit 1; }
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+
+          test -e /dev/kvm || {
+            echo 'ERROR: /dev/kvm unavailable; refusing to skip Android 15 update testing.' >&2
+            exit 1
+          }
+
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           sudo chmod 0666 /dev/kvm
+
           test -r /dev/kvm && test -w /dev/kvm
+
           adb kill-server || true
           adb start-server
           adb devices -l
@@ -337,7 +576,9 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+
           R="$RUNNER_TEMP/sq269-release"
+
           for f in \
             "$R/SurveyQuant_v1.0.269_FREE_ANDROID.apk" \
             "$R/SHA256SUMS.txt" \
@@ -348,16 +589,44 @@ jobs:
             "$R/v269-badging.txt" \
             "$R/android15/status.txt" \
             "$R/android15/test-result.txt"; do
-            test -s "$f" || { echo "ERROR: missing final acceptance evidence: $f" >&2; exit 1; }
+
+            test -s "$f" || {
+              echo "ERROR: missing final acceptance evidence: $f" >&2
+              exit 1
+            }
+
           done
+
           grep -Fq 'SQ269_REGRESSION=PASS' "$R/regression-v269.log"
-          grep -Eq '^SQ269_API35=PASS PID=[0-9]+ VERSION=269$' "$R/android15/status.txt"
-          grep -Fq 'PASS: V268 upgraded in place to V269, package and signature preserved, app data sentinel retained, and app launched.' "$R/android15/test-result.txt"
-          grep -Eq "package: name='com.surveyquant.app'.*versionCode='269'.*versionName='1\\.0\\.269'" "$R/v269-badging.txt"
-          for scheme in 'Verified using v1 scheme (JAR signing): true' 'Verified using v2 scheme (APK Signature Scheme v2): true' 'Verified using v3 scheme (APK Signature Scheme v3): true'; do grep -Fq "$scheme" "$R/apk-signature-verification.txt"; done
+
+          grep -Eq '^SQ269_API35=PASS PID=[0-9]+ VERSION=269$' \
+            "$R/android15/status.txt"
+
+          grep -Fq \
+            'PASS: V268 upgraded in place to V269, package and signature preserved, app data sentinel retained, and app launched.' \
+            "$R/android15/test-result.txt"
+
+          grep -Eq "package: name='com.surveyquant.app'.*versionCode='269'.*versionName='1\\.0\\.269'" \
+            "$R/v269-badging.txt"
+
+          for scheme in \
+            'Verified using v1 scheme (JAR signing): true' \
+            'Verified using v2 scheme (APK Signature Scheme v2): true' \
+            'Verified using v3 scheme (APK Signature Scheme v3): true'; do
+
+            grep -Fq "$scheme" "$R/apk-signature-verification.txt"
+
+          done
+
           grep -Fq 'Verification succesful' "$R/zipalign-verification.txt"
+
           (cd "$R" && sha256sum --check --strict SHA256SUMS.txt)
-          if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v269.txt"; then echo 'ERROR: fatal exception detected on Android 15.' >&2; exit 1; fi
+
+          if grep -q 'FATAL EXCEPTION' "$R/android15/logcat-v269.txt"; then
+            echo 'ERROR: fatal exception detected on Android 15.' >&2
+            exit 1
+          fi
+
           echo 'ACCEPTED: V269 CAD matcher equivalence, PDF coordinate alignment, original APK payload, signature, Android 15 in-place update and startup gates passed.'
 
       - name: Publish immutable V269 release
