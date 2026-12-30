@@ -84,7 +84,7 @@ jobs:
           test -s "$RUNNER_TEMP/sq270-tools/node_modules/typescript/lib/typescript.js"
           echo "NODE_PATH=$RUNNER_TEMP/sq270-tools/node_modules" >> "$GITHUB_ENV"
 
-      - name: Install Android SDK build tools
+      - name: Install Android SDK build tools and emulator
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -105,10 +105,11 @@ jobs:
           set -e
           test "$LICENSE_STATUS" -eq 0
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
-            'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
+            'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'emulator'
           test -x "$SDK_ROOT/build-tools/35.0.0/aapt"
           test -x "$SDK_ROOT/build-tools/35.0.0/apksigner"
           test -x "$SDK_ROOT/build-tools/35.0.0/zipalign"
+          test -x "$SDK_ROOT/emulator/emulator"
 
       - name: Download the immutable accepted v250 APK artifact
         uses: actions/download-artifact@v4
@@ -227,6 +228,33 @@ jobs:
           echo "SQ270_SIGNER=$NEW_CERT" >> "$GITHUB_ENV"
           echo 'PASS: v270 identity, package id, minSdk 21, zipalign, v1/v2/v3 signatures and original signing certificate verified.'
 
+      - name: Grant the Linux runner user access to KVM before starting Android Emulator
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "Runner user: $(id -un)"
+          id
+          if [ ! -c /dev/kvm ]; then
+            echo 'ERROR: /dev/kvm device is missing; this runner cannot provide hardware-accelerated x86_64 Android emulation.'
+            ls -la /dev/kvm /dev 2>&1 | head -n 80 || true
+            exit 1
+          fi
+          echo 'KVM permissions before repair:'
+          ls -l /dev/kvm
+          # GitHub-hosted Ubuntu runners may expose /dev/kvm to the kvm group
+          # without adding the transient runner account to that group.
+          # The runner VM is disposable, so grant the current job access only.
+          sudo chmod 0666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm || {
+            echo 'ERROR: /dev/kvm is still not readable and writable after chmod.'
+            ls -l /dev/kvm
+            exit 1
+          }
+          echo 'PASS: this job can read and write /dev/kvm.'
+          ls -l /dev/kvm
+          "$ANDROID_SDK_ROOT/emulator/emulator" -accel-check
+          echo 'PASS: Android Emulator confirms hardware acceleration is usable.'
+
       - name: Update v250 installation to v270 and launch on Android 15
         id: android15
         uses: reactivecircus/android-emulator-runner@v2
@@ -245,8 +273,28 @@ jobs:
           emulator-boot-timeout: 480
           disable-linux-hw-accel: false
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
+          emulator-options: -no-window -accel on -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none
           script: bash "$SQ270_PACKAGE_DIR/SQ270_ANDROID15_TEST.sh" "$SQ270_BASE_APK" "$SQ270_FINAL_APK" "$SQ270_ANDROID15_DIR"
+
+      - name: Save emulator startup diagnostics when Android 15 test fails
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          OUT="$RUNNER_TEMP/sq270-release/android15"
+          mkdir -p "$OUT"
+          if [ ! -s "$OUT/emulator-status.txt" ]; then
+            {
+              echo 'SQ270_API35=NOT_PASSED'
+              echo "Runner user: $(id -un)"
+              id
+              if [ -e /dev/kvm ]; then ls -l /dev/kvm; else echo '/dev/kvm is absent'; fi
+              adb devices -l 2>&1 || true
+              if [ -x "$ANDROID_HOME/emulator/emulator" ]; then
+                "$ANDROID_HOME/emulator/emulator" -accel-check 2>&1 || true
+              fi
+            } > "$OUT/emulator-status.txt"
+          fi
 
       - name: Upload APK and complete diagnostics
         if: always()
