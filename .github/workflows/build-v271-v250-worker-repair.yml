@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'SurveyQuant_V271_V250_DXF_WORKER_FIX_KIT.zip'
       - 'SQ271_FIX_AFTER_SQ270_PATCH.py'
       - '.github/workflows/build-v271-v250-worker-repair.yml'
 
@@ -37,7 +38,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify and extract the existing v250 repair toolchain
+      - name: Verify and extract v250 repair toolchain and v271 fix kit
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -48,13 +49,26 @@ jobs:
           test "$ACTUAL" = "$EXPECTED" || { echo "ERROR: patch package SHA-256 mismatch: $ACTUAL"; exit 1; }
           unzip -tq "$PACKAGE"
           PKG="$RUNNER_TEMP/sq271-tools"
-          mkdir -p "$PKG"
+          rm -rf "$PKG" && mkdir -p "$PKG"
           unzip -q "$PACKAGE" -d "$PKG"
           for f in SQ270_INDEX_PATCH.py SQ270_PATCH_APK.py SQ270_VALIDATE_HTML_SCRIPTS.py SQ270_DXF_WORKER_TEST.js; do
-            test -s "$PKG/$f" || { echo "ERROR: missing $f in verified patch package."; exit 1; }
+            test -s "$PKG/$f" || { echo "ERROR: missing $f in verified v250 patch package."; exit 1; }
           done
+
+          # The v271 Python patch is inside the ZIP the user uploaded to the repository.
+          # Extract it explicitly instead of incorrectly looking for a root-level .py file.
+          V271_KIT="$GITHUB_WORKSPACE/SurveyQuant_V271_V250_DXF_WORKER_FIX_KIT.zip"
+          test -s "$V271_KIT" || { echo 'ERROR: v271 fix-kit ZIP is missing from the repository root.'; exit 1; }
+          unzip -tq "$V271_KIT"
+          V271_DIR="$RUNNER_TEMP/sq271-fix-kit"
+          rm -rf "$V271_DIR" && mkdir -p "$V271_DIR"
+          unzip -q "$V271_KIT" -d "$V271_DIR"
+          test -s "$V271_DIR/SQ271_FIX_AFTER_SQ270_PATCH.py" || { echo 'ERROR: SQ271_FIX_AFTER_SQ270_PATCH.py is missing inside the v271 ZIP.'; unzip -Z1 "$V271_KIT"; exit 1; }
+          python3 -m py_compile "$V271_DIR/SQ271_FIX_AFTER_SQ270_PATCH.py"
+
           echo "SQ271_TOOL_DIR=$PKG" >> "$GITHUB_ENV"
-          echo 'PASS: verified v250 patch toolchain extracted.'
+          echo "SQ271_FIX_SCRIPT=$V271_DIR/SQ271_FIX_AFTER_SQ270_PATCH.py" >> "$GITHUB_ENV"
+          echo 'PASS: both verified v250 toolchain and uploaded v271 fix script extracted.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
@@ -140,10 +154,10 @@ jobs:
             "$SQ271_TOOL_DIR/SQ270_INDEX_PATCH.py" \
             "$SQ271_TOOL_DIR/SQ270_PATCH_APK.py" \
             "$SQ271_TOOL_DIR/SQ270_VALIDATE_HTML_SCRIPTS.py" \
-            "$GITHUB_WORKSPACE/SQ271_FIX_AFTER_SQ270_PATCH.py"
+            "$SQ271_FIX_SCRIPT"
           python3 "$SQ271_TOOL_DIR/SQ270_INDEX_PATCH.py" \
             --index-html "$RUNNER_TEMP/sq271-build/index-v250.html"
-          python3 "$GITHUB_WORKSPACE/SQ271_FIX_AFTER_SQ270_PATCH.py" \
+          python3 "$SQ271_FIX_SCRIPT" \
             --index-html "$RUNNER_TEMP/sq271-build/index-v250.html" \
             | tee "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.json"
           grep -q '"result": "PATCHED"' "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.json"
