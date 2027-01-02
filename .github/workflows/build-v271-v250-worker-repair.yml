@@ -178,8 +178,41 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          SOURCE_HTML="$RUNNER_TEMP/sq271-build/index-v250.html"
+          JS_CHECK_HTML="$RUNNER_TEMP/sq271-build/index-v250-js-check.html"
+
+          # The v271 patch embeds the DXF parser as Base64 in a non-JavaScript
+          # application/octet-stream script element. The legacy v270 validator
+          # scans every script body and mistakes that payload for JavaScript.
+          # Create a validation-only copy with that one payload body blanked.
+          # The real APK input remains untouched and still contains the parser.
+          python3 - "$SOURCE_HTML" "$JS_CHECK_HTML" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          source = Path(sys.argv[1])
+          target = Path(sys.argv[2])
+          html = source.read_text(encoding="utf-8")
+          pattern = re.compile(
+              r'(<script\b(?=[^>]*\bid=["\']sq-dxf-parser-worker-source["\'])'
+              r'(?=[^>]*\btype=["\']application/octet-stream["\'])[^>]*>)'
+              r'.*?(</script\s*>)',
+              re.IGNORECASE | re.DOTALL,
+          )
+          filtered, count = pattern.subn(r"\1\2", html)
+          if count != 1:
+              raise SystemExit(
+                  f"ERROR: expected exactly one embedded DXF parser payload block; found {count}"
+              )
+          if "sq-dxf-parser-worker-source" not in filtered:
+              raise SystemExit("ERROR: embedded DXF parser marker disappeared during validation filtering")
+          target.write_text(filtered, encoding="utf-8")
+          print("PASS: validation-only HTML copy excludes the Base64 payload body; APK source remains unchanged.")
+          PY
+
           python3 "$SQ271_TOOL_DIR/SQ270_VALIDATE_HTML_SCRIPTS.py" \
-            "$RUNNER_TEMP/sq271-build/index-v250.html" \
+            "$JS_CHECK_HTML" \
             | tee "$RUNNER_TEMP/sq271-release/html-script-check.log"
           node --check "$SQ271_WORKER_TEST"
           node "$SQ271_WORKER_TEST" \
