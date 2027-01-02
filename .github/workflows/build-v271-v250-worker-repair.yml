@@ -7,7 +7,6 @@ on:
     branches: [main]
     paths:
       - 'SurveyQuant_V271_V250_DXF_WORKER_FIX_KIT.zip'
-      - 'SQ271_FIX_AFTER_SQ270_PATCH.py'
       - '.github/workflows/build-v271-v250-worker-repair.yml'
 
 permissions:
@@ -59,16 +58,23 @@ jobs:
           # Extract it explicitly instead of incorrectly looking for a root-level .py file.
           V271_KIT="$GITHUB_WORKSPACE/SurveyQuant_V271_V250_DXF_WORKER_FIX_KIT.zip"
           test -s "$V271_KIT" || { echo 'ERROR: v271 fix-kit ZIP is missing from the repository root.'; exit 1; }
+          V271_ACTUAL="$(sha256sum "$V271_KIT" | awk '{print $1}')"
+          V271_EXPECTED='04616fc23175143dbde038f41bf605445f58b257b5e061c3216e9ead2fde9782'
+          test "$V271_ACTUAL" = "$V271_EXPECTED" || { echo "ERROR: v271 fix-kit SHA-256 mismatch: $V271_ACTUAL"; exit 1; }
           unzip -tq "$V271_KIT"
           V271_DIR="$RUNNER_TEMP/sq271-fix-kit"
           rm -rf "$V271_DIR" && mkdir -p "$V271_DIR"
           unzip -q "$V271_KIT" -d "$V271_DIR"
-          test -s "$V271_DIR/SQ271_FIX_AFTER_SQ270_PATCH.py" || { echo 'ERROR: SQ271_FIX_AFTER_SQ270_PATCH.py is missing inside the v271 ZIP.'; unzip -Z1 "$V271_KIT"; exit 1; }
+          for f in SQ271_FIX_AFTER_SQ270_PATCH.py SQ271_DXF_EMBEDDED_WORKER_TEST.js README_V271_AR.txt; do
+            test -s "$V271_DIR/$f" || { echo "ERROR: missing $f inside the verified v271 ZIP."; unzip -Z1 "$V271_KIT"; exit 1; }
+          done
           python3 -m py_compile "$V271_DIR/SQ271_FIX_AFTER_SQ270_PATCH.py"
+          node --check "$V271_DIR/SQ271_DXF_EMBEDDED_WORKER_TEST.js"
 
           echo "SQ271_TOOL_DIR=$PKG" >> "$GITHUB_ENV"
           echo "SQ271_FIX_SCRIPT=$V271_DIR/SQ271_FIX_AFTER_SQ270_PATCH.py" >> "$GITHUB_ENV"
-          echo 'PASS: both verified v250 toolchain and uploaded v271 fix script extracted.'
+          echo "SQ271_WORKER_TEST=$V271_DIR/SQ271_DXF_EMBEDDED_WORKER_TEST.js" >> "$GITHUB_ENV"
+          echo 'PASS: v250 patch toolchain and SHA-256-verified v271 fix/test kit extracted.'
 
       - name: Set up Java, Python and Node
         uses: actions/setup-java@v4
@@ -159,11 +165,14 @@ jobs:
             --index-html "$RUNNER_TEMP/sq271-build/index-v250.html"
           python3 "$SQ271_FIX_SCRIPT" \
             --index-html "$RUNNER_TEMP/sq271-build/index-v250.html" \
-            | tee "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.json"
-          grep -q '"result": "PATCHED"' "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.json"
-          grep -q '"dxf_worker_route": true' "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.json"
-          grep -q '"main_thread_dxf_parse_removed": true' "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.json"
-          echo 'PASS: v250 source now routes DXF files through the isolated worker; worker profile augmentation is embedded.'
+            --dxf-parser "$RUNNER_TEMP/sq271-build/dxf-parser.js" \
+            --report "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.json" \
+            | tee "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.log"
+          grep -Eq '"result": "(PATCHED|ALREADY_PATCHED)"' "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.log"
+          grep -q '"worker_builder_self_contained": true' "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.log"
+          grep -q '"worker_no_parser_importscripts": true' "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.log"
+          grep -q '"profile_augment_in_worker": true' "$RUNNER_TEMP/sq271-release/v271-worker-patch-report.log"
+          echo 'PASS: DXF parser is embedded in the Blob Worker; no DXF parser file:// importScripts call remains.'
 
       - name: Validate JavaScript, DXF worker and large-file stress case
         shell: bash
@@ -172,16 +181,18 @@ jobs:
           python3 "$SQ271_TOOL_DIR/SQ270_VALIDATE_HTML_SCRIPTS.py" \
             "$RUNNER_TEMP/sq271-build/index-v250.html" \
             | tee "$RUNNER_TEMP/sq271-release/html-script-check.log"
-          node --check "$SQ271_TOOL_DIR/SQ270_DXF_WORKER_TEST.js"
-          NODE_PATH="$NODE_PATH" node "$SQ271_TOOL_DIR/SQ270_DXF_WORKER_TEST.js" \
-            "$RUNNER_TEMP/sq271-build/index-v250.html" \
-            "$RUNNER_TEMP/sq271-build/dxf-parser.js" \
+          node --check "$SQ271_WORKER_TEST"
+          node "$SQ271_WORKER_TEST" \
+            --html "$RUNNER_TEMP/sq271-build/index-v250.html" \
+            --parser "$RUNNER_TEMP/sq271-build/dxf-parser.js" \
             | tee "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
-          grep -q '"largeEntities":120000' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
-          grep -q '"largeWorker":"PASS"' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
-          grep -q '"smallPolylines":1' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
-          grep -q 'Worker' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
-          echo 'PASS: 120,000-entity worker stress test and small-file DXF assertions passed.'
+          grep -q '"result": "PASS"' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
+          grep -q '"largeEntities": 120000' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
+          grep -q '"workerImportScripts": false' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
+          grep -q '"embeddedParserSmoke": true' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
+          grep -q '"profileAugmenter": true' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
+          grep -q '"profileOnlyWhenRequested": true' "$RUNNER_TEMP/sq271-release/dxf-worker-test.log"
+          echo 'PASS: self-contained DXF Worker syntax, 120,000-entity stress transfer, profile augmentation and original buffer return.'
 
       - name: Patch v250 APK and verify all unrelated payloads remain byte-identical
         shell: bash
@@ -320,6 +331,7 @@ jobs:
             ${{ runner.temp }}/sq271-release/SHA256SUMS.txt
             ${{ runner.temp }}/sq271-release/SQ271_APK_PATCH_REPORT.json
             ${{ runner.temp }}/sq271-release/v271-worker-patch-report.json
+            ${{ runner.temp }}/sq271-release/v271-worker-patch-report.log
             ${{ runner.temp }}/sq271-release/apk-payload-preservation.log
             ${{ runner.temp }}/sq271-release/html-script-check.log
             ${{ runner.temp }}/sq271-release/dxf-worker-test.log
@@ -338,8 +350,13 @@ jobs:
           test -s "$R/SHA256SUMS.txt"
           grep -q '"result": "PASS"' "$R/apk-payload-preservation.log"
           grep -q '"preserved_payload_count": 666' "$R/apk-payload-preservation.log"
-          grep -q '"largeEntities":120000' "$R/dxf-worker-test.log"
-          grep -q '"largeWorker":"PASS"' "$R/dxf-worker-test.log"
+          grep -q '"result": "PASS"' "$R/dxf-worker-test.log"
+          grep -q '"largeEntities": 120000' "$R/dxf-worker-test.log"
+          grep -q '"workerImportScripts": false' "$R/dxf-worker-test.log"
+          grep -q '"embeddedParserSmoke": true' "$R/dxf-worker-test.log"
+          grep -q '"profileAugmenter": true' "$R/dxf-worker-test.log"
+          grep -q '"profileOnlyWhenRequested": true' "$R/dxf-worker-test.log"
+          grep -q '"worker_no_parser_importscripts": true' "$R/v271-worker-patch-report.log"
           grep -Eq '^SQ271_API35=PASS PID=[0-9]+ VERSION=271$' "$R/android15/emulator-status.txt"
           grep -q 'Verified using v1 scheme (JAR signing): true' "$R/apk-signature-verification.txt"
           grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' "$R/apk-signature-verification.txt"
@@ -373,9 +390,9 @@ jobs:
           body: |
             مبني على ملف APK المقبول v250 فقط، مع الحفاظ على بقية ملفات APK دون تغيير.
 
-            الإصلاحات: تضمين دوال استعادة DXF داخل Worker بدل استدعاء دوال غير مرئية من نطاق IIFE؛ توجيه قراءة DXF عبر Worker معزول؛ الإبقاء على مسار احتياطي محدود للملفات الصغيرة؛ الحفاظ على هوية الحزمة والتوقيع الأصليين.
+            الإصلاحات: تضمين dxf-parser.js داخل Blob Worker بدل importScripts(file://)؛ تشغيل استعادة المسارات داخل العامل فقط عند طلب Level by Layer عبر profileSource؛ إبقاء بايتات DXF الأصلية وإرجاعها دون تعديل؛ الحفاظ على هوية الحزمة والتوقيع الأصليين.
 
-            تنبيه: اختبارات CI تشمل اختبار Worker اصطناعيًا حتى 120,000 كيان واختبار تحديث Android 15. تم اختبار ملف DXF المرفق محليًا على محرك القراءة، لكن يلزم اختبار الملف نفسه على جهاز Android قبل اعتماد الأداء النهائي للهاتف.
+            تنبيه: اختبارات CI تشمل فحص صياغة الصفحة، وبناء Worker مكتفٍ بذاته، واختبار نقل نموذج اصطناعي من 120,000 كيان، وتشغيل تحديث Android 15 فوق v250. يلزم اختبار ملف DXF الأصلي ذي 75 ميجابايت على جهاز Android فعلي قبل اعتماد الأداء النهائي.
           draft: false
           prerelease: false
           make_latest: true
